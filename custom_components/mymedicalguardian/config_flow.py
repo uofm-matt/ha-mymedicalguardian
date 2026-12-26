@@ -32,11 +32,12 @@ USER_SCHEMA = vol.Schema(
         vol.Required(CONF_PASSWORD): str,
     }
 )
-REAUTH_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): str})
 
 
 async def _validate(email: str, password: str) -> str | None:
     """Return None on success, or an error key for the form."""
+    if "@" not in email:
+        return "email_required"
     async with PortalClient(email, password, verify=client_context()) as client:
         try:
             await client.fetch_snapshot()
@@ -77,6 +78,20 @@ class MGConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def _validate_replacement(
+        self, entry: ConfigEntry, email: str, password: str
+    ) -> str | None:
+        """Validate a login that will replace the one stored in the entry."""
+        if "@" in email:
+            await self.async_set_unique_id(email.lower())
+            if "@" in entry.data[CONF_EMAIL]:
+                self._abort_if_unique_id_mismatch()
+            else:
+                # Set up on the retired portal, which also took a username. Nothing
+                # says which email that was, so any email that signs in is accepted.
+                self._abort_if_unique_id_configured()
+        return await _validate(email, password)
+
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
@@ -87,20 +102,30 @@ class MGConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         entry = self._get_reauth_entry()
+        stored = entry.data[CONF_EMAIL]
         if user_input is not None:
-            if err := await _validate(
-                entry.data[CONF_EMAIL], user_input[CONF_PASSWORD]
+            if err := await self._validate_replacement(
+                entry, user_input[CONF_EMAIL], user_input[CONF_PASSWORD]
             ):
                 errors["base"] = err
             else:
                 return self.async_update_reload_and_abort(
-                    entry, data={**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]}
+                    entry,
+                    unique_id=self.unique_id,
+                    data={**entry.data, **user_input},
                 )
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=REAUTH_SCHEMA,
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_EMAIL, default=stored if "@" in stored else vol.UNDEFINED
+                    ): str,
+                    vol.Required(CONF_PASSWORD): str,
+                }
+            ),
             errors=errors,
-            description_placeholders={"email": entry.data[CONF_EMAIL]},
+            description_placeholders={"email": stored},
         )
 
     async def async_step_reconfigure(
@@ -109,15 +134,14 @@ class MGConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         entry = self._get_reconfigure_entry()
         if user_input is not None:
-            await self.async_set_unique_id(user_input[CONF_EMAIL].lower())
-            self._abort_if_unique_id_mismatch()
-            if err := await _validate(
-                user_input[CONF_EMAIL], user_input[CONF_PASSWORD]
+            if err := await self._validate_replacement(
+                entry, user_input[CONF_EMAIL], user_input[CONF_PASSWORD]
             ):
                 errors["base"] = err
             else:
                 return self.async_update_reload_and_abort(
                     entry,
+                    unique_id=self.unique_id,
                     title=user_input[CONF_NAME],
                     data=user_input,
                 )

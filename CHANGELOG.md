@@ -2,6 +2,21 @@
 
 Newest first, one entry per change: what changed, then why.
 
+## 1.1.1 — 2026-12-26
+
+Upgrade notes:
+
+- If you set the integration up with a username, 1.1.0 could not sign in and its sign-in form could not fix that. After this update, open the sign-in prompt (or ⋮ → Reconfigure) and enter your full email address. Entities and history are kept.
+- The 1.1.0 notes said a saved login carries over. That holds only for a saved email address.
+- If you copied the Fall / SOS or stale-data example from the README, copy it again. Neither worked for something that was already the case when Home Assistant started.
+
+Changes:
+
+- Fix: the sign-in prompt and Reconfigure accept an email address in place of a saved username — the old portal took either, the new one takes only the email, and the prompt asked for a password alone. A saved email still cannot be changed to a different one.
+- A login without an `@` is refused with the reason before it is sent — the portal only answers "invalid credentials", which points at the password.
+- README, Fall / SOS example: added a start trigger with a 15 minute window — Home Assistant ignores state triggers while it starts, so a Fall found on the first poll after a restart sent no notification.
+- README, stale-data example: checks every 10 minutes instead of waiting for a change, and repeats at most every 12 hours — a sensor already unavailable at startup never changes, so the alarm stayed silent. Tests run both examples through a real startup.
+
 ## 1.1.0 — 2026-12-26
 
 Upgrade notes:

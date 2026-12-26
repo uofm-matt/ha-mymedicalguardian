@@ -90,7 +90,7 @@ Changelogs live in [Releases](https://github.com/uofm-matt/ha-mymedicalguardian/
 The config flow takes:
 
 - **Name** — display title for the device. This prefixes every entity (e.g. `Mom`, `Dad`, `Grandma`). You can rename later via the device card.
-- **Email / username** — your MyGuardian login
+- **Email** — the full email address of your MyGuardian login. Since December 2026 the portal does not accept a username
 - **Password**
 
 After setup, click **Configure** on the integration card to adjust:
@@ -99,7 +99,7 @@ After setup, click **Configure** on the integration card to adjust:
 
 The integration signs in once, keeps the session, and signs in again when the portal ends it. Credentials are stored in HA's standard config-entry storage and never logged.
 
-To update the password or the display name, use **⋮ → Reconfigure** on the integration card. The email cannot be changed there; delete the entry and add it again to track a different account.
+To update the password or the display name, use **⋮ → Reconfigure** on the integration card. If you set the integration up with a username, replace it with the email address there or in the sign-in prompt. To track a different account, delete the entry and add it again.
 
 ## How data is updated
 
@@ -121,25 +121,35 @@ Drop these in your `automations.yaml` (adjust entity IDs to match your install).
   trigger:
     - platform: state
       entity_id: event.mom_alert
+      id: live
+    # Home Assistant ignores state triggers while it starts, so an emergency found on
+    # the first poll after a restart needs this one.
+    - platform: homeassistant
+      event: start
+      id: startup
+  variables:
+    source: "{{ 'live' if trigger.id == 'live' else 'startup' }}"
+    kind: "{{ (trigger.to_state if source == 'live' else states['event.mom_alert']).attributes.event_type | default('') }}"
+    fired: "{{ (trigger.to_state if source == 'live' else states['event.mom_alert']).state | default('') }}"
+    seen: "{{ (trigger.to_state if source == 'live' else states['event.mom_alert']).attributes.observed_at | default('') }}"
+    place: "{{ (trigger.to_state if source == 'live' else states['event.mom_alert']).attributes.address | default('unknown', true) }}"
   condition:
-    - "{{ trigger.to_state.attributes.event_type in ['Fall', 'SOS'] }}"
+    - "{{ kind in ['Fall', 'SOS'] }}"
     # The entity's state is the time it fired. Home Assistant writes that state again
     # after a restart or a portal outage; without this line the old emergency is
     # announced a second time.
     - >-
-      {{ (now() - as_datetime(trigger.to_state.state,
-      default=now() - timedelta(days=1))).total_seconds() < 60 }}
+      {{ (now() - as_datetime(fired, default=now() - timedelta(days=1))).total_seconds()
+      < (60 if source == 'live' else 900) }}
   action:
     - service: notify.family_group
       data:
-        title: "🚨 {{ trigger.to_state.attributes.event_type }} alert"
+        title: "🚨 {{ kind }} alert"
         message: >-
-          Mom triggered {{ trigger.to_state.attributes.event_type }}
-          ({{ trigger.to_state.attributes.observed_at }}).
-          Last known location: {{ trigger.to_state.attributes.address }}
+          Mom triggered {{ kind }} ({{ seen }}). Last known location: {{ place }}
 ```
 
-If you copied this example from an earlier version, add the second condition. The portal's events carry no location, so `address` and `location` are the last known fix, which can be an hour old; `location.observed_at` says when it was taken.
+If you copied this example before 1.1.1, copy it again: older ones miss an emergency found while Home Assistant is starting. The portal's events carry no location, so `address` and `location` are the last known fix, which can be an hour old; `location.observed_at` says when it was taken.
 
 ### Low-battery warning
 
@@ -164,13 +174,22 @@ If you copied this example from an earlier version, add the second condition. Th
 
 ```yaml
 - alias: "Mom: device offline"
+  # Checked on a clock: a sensor that is already unavailable when Home Assistant starts
+  # never changes state, so a state trigger would stay silent.
   trigger:
-    - platform: state
+    - platform: time_pattern
+      minutes: "/10"
+  condition:
+    - condition: state
       entity_id: binary_sensor.mom_online
       # off: the device went quiet. unavailable: the integration cannot read the
       # portal, so Fall / SOS alerts are off too.
-      to: ["off", "unavailable", "unknown"]
+      state: ["off", "unavailable", "unknown"]
       for: "02:00:00"
+    # Remind twice a day until it is fixed.
+    - >-
+      {{ this.attributes.last_triggered is none
+      or now() - this.attributes.last_triggered > timedelta(hours=12) }}
   action:
     - service: notify.me
       data:

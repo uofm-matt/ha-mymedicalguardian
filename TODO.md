@@ -5,7 +5,8 @@ Grades 2026-12-23 (audit, before the 1.1.0 rebuild): architecture B+, code B-, t
 
 ## Now: target 2026-12-27
 
-- [ ] **Confirm 1.1.0 on a home install.** It has run in a scratch Home Assistant 2026.12.3 against the live portal, not yet as an update through HACS. After the update, `binary_sensor.<name>_online` must not be `unavailable`.
+- [ ] **Try the 1.1.1 sign-in prompt against the live portal.** Tests cover replacing a saved username with an email on a fake portal that answers like the real one. Nobody has used the new form on the real one.
+- [ ] **See a real event arrive on a home install.** 1.1.0 runs on one, and all 9 entities read the live portal. No event has fired there yet; the first charger event will show it.
 
 ## Next: after the release, target 2027-01-06
 
@@ -20,6 +21,8 @@ Grades 2026-12-23 (audit, before the 1.1.0 rebuild): architecture B+, code B-, t
 
 ## Closed
 
+<!-- fixed in 1.1.1, 2026-12-26: `pytest -k found_during_startup` -->
+- [ ] **High: the README Fall/SOS automation misses an emergency found during startup.** Home Assistant does not run state triggers while it starts, so a Fall read on the first poll after a restart fires the event and no notification (reproduced on 2026.10.4). Add a `homeassistant: start` trigger with a 15 minute freshness window, and a test beside `pytest -k readme_automation`.
 <!-- enabled 2026-12-26 with the 1.1.0 push -->
 - [ ] **Medium: turn CI back on.** GitHub disabled the Validate workflow on 2026-12-10 after 60 days without a commit (`disabled_inactivity`). `gh workflow enable validate.yaml`, then confirm a push runs it.
 <!-- fixed in 1.1.0, 2026-12-26: new client in `api.py`; real Home Assistant 2026.12.3 loads all 9 entities from the live portal and fires a real Fall -->

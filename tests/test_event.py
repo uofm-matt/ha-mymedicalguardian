@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import yaml
 from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD
-from homeassistant.core import State
+from homeassistant.core import CoreState, State
 from homeassistant.setup import async_setup_component
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant_custom_component.common import (
@@ -1008,8 +1008,57 @@ async def test_readme_stale_data_alarm_fires_in_a_portal_outage(hass, freezer):
     freezer.move_to(start + timedelta(hours=2, minutes=5))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
+    await hass.services.async_call(
+        "automation", "turn_off", {"entity_id": "all"}, blocking=True
+    )
 
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "minutes_ago", "expected"),
+    [("Fall", 1, 1), ("Fall", 60, 0), ("SOS", 1, 1)],
+)
+async def test_readme_automation_announces_an_emergency_found_during_startup(
+    hass, kind, minutes_ago, expected
+):
+    # Home Assistant arms state triggers only once it has started, and the first poll
+    # comes before that.
+    hass.set_state(CoreState.not_running)
+    assert await async_setup_component(hass, "homeassistant", {})
+    sent = await _run_automation(hass, "Notify on Fall / SOS", "family_group")
+    fired = utcnow() - timedelta(minutes=minutes_ago)
+    hass.states.async_set(
+        "event.mom_alert",
+        fired.isoformat(),
+        {"event_type": kind, "observed_at": fired.isoformat()},
+    )
+    await hass.async_start()
+    await hass.async_block_till_done()
+
+    assert len(sent) == expected
+    assert all(kind in data["title"] for data in sent)
+
+
+async def test_readme_stale_data_alarm_fires_when_already_silent_at_startup(
+    hass, freezer
+):
+    hass.set_state(CoreState.not_running)
+    assert await async_setup_component(hass, "homeassistant", {})
+    sent = await _run_automation(hass, "Stale-data alarm", "me")
+    hass.states.async_set("binary_sensor.mom_online", "unavailable")
+    await hass.async_start()
+    counts = []
+    for hours in (1.5, 1, 10, 2.5):
+        freezer.tick(timedelta(hours=hours))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        counts.append(len(sent))
+    await hass.services.async_call(
+        "automation", "turn_off", {"entity_id": "all"}, blocking=True
+    )
+
+    assert counts == [0, 1, 1, 2]  # after 2 h, then at most every 12 h
 
 
 @pytest.fixture

@@ -6,29 +6,31 @@
         "description": "Enter your MyGuardian caregiver-portal credentials. The name is used as the device title and prefixes every entity (e.g. \"Mom Location\", \"Mom Battery\") — pick whatever reads well in your dashboard.",
         "data": {
           "name": "Name (e.g. \"Mom\", \"Dad\")",
-          "email": "Email / username",
+          "email": "Email",
           "password": "Password"
         }
       },
       "reauth_confirm": {
-        "title": "MyMedicalGuardian password expired",
-        "description": "Enter the current password for {email}.",
+        "title": "MyMedicalGuardian sign-in needed",
+        "description": "The portal did not accept the saved login ({email}). Enter the full email address and the current password. Since December 2026 the portal does not accept a username.",
         "data": {
+          "email": "Email",
           "password": "Password"
         }
       },
       "reconfigure": {
         "title": "MyMedicalGuardian reconfigure",
-        "description": "Update the display name or password for {current_email}. The account email can't be changed here — remove and re-add the integration to track a different account.",
+        "description": "Update the display name or password for {current_email}. A saved username can be replaced by its email address here. To track a different account, remove and re-add the integration.",
         "data": {
           "name": "Name",
-          "email": "Email / username",
+          "email": "Email",
           "password": "Password"
         }
       }
     },
     "error": {
       "invalid_auth": "Login was rejected. Check the email and password.",
+      "email_required": "Enter the full email address. The portal no longer accepts a username.",
       "cannot_connect": "Could not reach app.medicalguardian.com or read the response.",
       "unknown": "Unexpected error — see the Home Assistant log."
     },

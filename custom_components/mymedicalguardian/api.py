@@ -19,7 +19,7 @@ from urllib.parse import quote
 import httpx
 
 BASE = "https://app.medicalguardian.com"
-UA = "ha-mymedicalguardian/1.1.0"
+UA = "ha-mymedicalguardian/1.1.1"
 
 # Emergency event names that must never be masked by a newer routine event.
 CRITICAL_ALERTS = frozenset({"Fall", "SOS"})
