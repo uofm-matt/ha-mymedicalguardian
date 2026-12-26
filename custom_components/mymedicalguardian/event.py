@@ -2,12 +2,12 @@
 
 Unlike `sensor.event` (which exposes the latest *location-history* event type as
 a string state), this `EventEntity` triggers HA's event bus the moment a new
-deviceStatus entry appears — perfect for automating on Fall / SOS within one
+activity-feed entry appears — perfect for automating on Fall / SOS within one
 poll cycle.
 
 Firing is gated by a fixed baseline (`_fired_through`: the mark restored from the
 last event HA persisted, else the moment monitoring began) plus a set of the
-alerts already fired, keyed `(type, observed_at)`. An alert fires only when it is
+alerts already fired, keyed `(portal_type, observed_at)`. An alert fires only when it is
 newer than the baseline and not yet in the set, so the entity never re-fires one,
 never replays an alert that predates startup, and cannot lose an older Fall/SOS
 because a newer routine event fired first (the portal posts with lag, so arrival
@@ -25,7 +25,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import utcnow
 
 from . import MGConfigEntry
-from .api import Alert, critical_type
+from .api import CRITICAL_ALERTS, OTHER_ALERT, Alert
 from .coordinator import MGCoordinator
 from .entity import MGEntity
 
@@ -34,9 +34,8 @@ PARALLEL_UPDATES = 0
 ALERT_TYPES = [
     "Heart Beat", "On Cradle", "Off Cradle", "Fall", "SOS", "Manual Test", "Power On",
 ]  # fmt: skip
-# Catch-all so a portal-introduced type still fires an automation (HA rejects a
-# _trigger_event type absent from _attr_event_types) instead of being dropped.
-OTHER_ALERT = "Other"
+# OTHER_ALERT is the catch-all, so a type the portal introduces still fires an
+# automation (HA rejects a _trigger_event type absent from _attr_event_types).
 EVENT_TYPES = [*ALERT_TYPES, OTHER_ALERT]
 
 # Bound on remembered fired alerts; far above the portal's recent-alerts window.
@@ -107,7 +106,11 @@ class MGAlertEvent(MGEntity, EventEntity):
             )
             self._latest_fired = mark
             self._fired_through = mark
-            persisted = attrs.get("fired")
+            # Named "handled" since 1.1.0. Older releases stored a "fired" list keyed
+            # on the retired portal's labels, which match nothing in the new feed;
+            # reading it would replay the last alert. The two portals agree on
+            # timestamps, so for those states the mark is enough.
+            persisted = attrs.get("handled")
             if mark is not None and isinstance(persisted, list):
                 # The fired set survived the restart, so look back past the mark:
                 # a Fall posted late with a stamp older than the last routine
@@ -116,15 +119,11 @@ class MGAlertEvent(MGEntity, EventEntity):
                 # it (handled by an earlier session or version, or pre-install),
                 # and firing those would replay them.
                 self._fired = {k for i in persisted if (k := _fired_key(i))}
-                floor = _parse_iso(attrs.get("fired_floor"))
-                lookback = mark - _RESTART_LOOKBACK
-                # 1.0.2 stored the set without a floor. From that state a late
-                # Fall and an already handled one look the same, and a missed
-                # Fall costs more than a repeated one, so that one restart keeps
-                # the full lookback. The floor stored from here on ends it.
-                self._fired_through = (
-                    lookback if floor is None else max(lookback, min(floor, mark))
-                )
+                floor = _parse_iso(attrs.get("fired_floor")) or mark
+                self._fired_through = max(mark - _RESTART_LOOKBACK, min(floor, mark))
+            elif mark is not None:
+                # To the end of that second, in case the old portal dropped a fraction.
+                self._fired_through = mark.replace(microsecond=999_999)
             # v1.0.0 persisted minute-resolution marks and never set the
             # 'alert_type' attribute (added in v1.0.1), so its absence is a
             # reliable legacy signal — unlike the wall-clock seconds, which the
@@ -179,19 +178,19 @@ class MGAlertEvent(MGEntity, EventEntity):
             key: a
             for a in alerts
             if a.observed_at > baseline
-            and (key := (a.type, a.observed_at)) not in self._fired
+            and (key := (a.portal_type, a.observed_at)) not in self._fired
         }
         fresh = list(unfired.values())
         if not fresh:
             return []
-        if critical := [a for a in fresh if critical_type(a.type)]:
+        if critical := [a for a in fresh if a.type in CRITICAL_ALERTS]:
             return sorted(critical, key=lambda a: a.observed_at)
         newest = max(fresh, key=lambda a: a.observed_at)
         self._remember(a for a in fresh if a is not newest)
         return [newest]
 
     def _remember(self, alerts: Iterable[Alert]) -> None:
-        self._fired.update((a.type, a.observed_at) for a in alerts)
+        self._fired.update((a.portal_type, a.observed_at) for a in alerts)
         if len(self._fired) > _FIRED_CAP:
             self._fired = set(sorted(self._fired, key=lambda k: k[1])[-_FIRED_CAP:])
 
@@ -202,9 +201,6 @@ class MGAlertEvent(MGEntity, EventEntity):
         # skewed future stamp cannot block real alerts after the restart.
         mark = min(alert.observed_at, utcnow())
         self._latest_fired = max(mark, self._latest_fired or mark)
-        event_type = critical_type(alert.type) or (
-            alert.type if alert.type in ALERT_TYPES else OTHER_ALERT
-        )
         # A restart never looks back further than the lookback, so only keys
         # inside it are worth storing, and storing all of them keeps the set
         # complete from this session's baseline. Past the size bound the oldest
@@ -215,20 +211,24 @@ class MGAlertEvent(MGEntity, EventEntity):
             -_PERSIST_FIRED:
         ]
         floor = min(self._fired_through or self._added_at, self._latest_fired)
+        # The feed's events carry no place, so attach the last known one, with its
+        # own time: it can be an hour older than the event.
+        place = self.coordinator.data.latest_location
         # Nest coords under `location` so HA's map doesn't sniff lat/lon and render
         # this event entity as an extra pin (the device_tracker is canonical).
         self._trigger_event(
-            event_type,
+            alert.type,
             {
-                "alert_type": alert.type,
-                "address": alert.address,
+                "alert_type": alert.portal_type,
+                "address": place.address if place else None,
                 "location": {
-                    "latitude": alert.latitude,
-                    "longitude": alert.longitude,
+                    "latitude": place.latitude if place else None,
+                    "longitude": place.longitude if place else None,
+                    "observed_at": place.observed_at.isoformat() if place else None,
                 },
                 "observed_at": alert.observed_at.astimezone(UTC).isoformat(),
                 "fired_through": self._latest_fired.astimezone(UTC).isoformat(),
                 "fired_floor": floor.astimezone(UTC).isoformat(),
-                "fired": [[t, when.astimezone(UTC).isoformat()] for t, when in kept],
+                "handled": [[t, when.astimezone(UTC).isoformat()] for t, when in kept],
             },
         )

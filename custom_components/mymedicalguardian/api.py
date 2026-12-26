@@ -1,105 +1,51 @@
-"""Async client for mymedicalguardian.com.
+"""Client for Medical Guardian's caregiver portal, app.medicalguardian.com.
 
-One login produces a Snapshot containing:
-  - recent locations (from /managedcare/location-history)
-  - battery / signal / steps / charging / device model (from /ajax_handlers/Account/dashboard/)
-
-Both are server-rendered. Some widgets embed JSON literals as JavaScript variables
-inside HTML fragments; we extract those by regex rather than executing JS.
+Signs in with email and password, keeps the session cookie, and reads four JSON
+feeds into one Snapshot: the activity feed (Fall, SOS and cradle events), the
+device status card (battery, signal, model), the location history, and today's
+steps. The API is private and undocumented; the shapes below were read from a live
+account on 2026-12-23.
 """
 
-import json
-import logging
 import math
 import re
-from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from ssl import SSLContext
+from typing import Any, Self
+from urllib.parse import quote
 
 import httpx
 
-_LOGGER = logging.getLogger(__name__)
+BASE = "https://app.medicalguardian.com"
+UA = "ha-mymedicalguardian/1.1.0"
 
-BASE = "https://www.mymedicalguardian.com"
-UA = "ha-mymedicalguardian/1.0.3"
+# Emergency event names that must never be masked by a newer routine event.
+CRITICAL_ALERTS = frozenset({"Fall", "SOS"})
+OTHER_ALERT = "Other"
 
-_CSRF_RE = re.compile(r'name="ci_csrf_token"[^>]*value="([^"]*)"')
-_CARD_RE = re.compile(
-    r"<strong>([^<]+)</strong>.*?"
-    r'<div class="mb-1">\s*([^<]+?)\s*</div>\s*'
-    r'<div class="mb-1">\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*</div>\s*'
-    r'<div class="text-muted">\s*([^<]+?)\s*</div>',
-    re.DOTALL,
-)
-_WHEN_RE = re.compile(
-    r"\b([A-Z][a-z]{2}) (\d{1,2}), (\d{4}) (\d{1,2}):(\d{2}) (AM|PM) ([A-Za-z]{2,4})\b"
-)
-_BATTERY_RE = re.compile(r"const\s+batteryInfo\s*=\s*(\{[^;]+?\})\s*;", re.DOTALL)
-_DEVICE_STATUS_RE = re.compile(r"\bdeviceStatus\s*=\s*(?=\[)")
-# Cancel / clear / test / disabled labels name an emergency without being one.
-_NOT_CRITICAL_RE = re.compile(
-    r"cancel|clear|dismiss|resolv|false|test|disabl", re.IGNORECASE
-)
-_STEPS_RE = re.compile(r"todaysSteps\s*=\s*JSON\.parse\(\s*'((?:\\.|[^'\\])*)'\s*\)")
-_SIGNAL_LABEL_RE = re.compile(r"SIGNAL</h4>\s*<p[^>]*>\s*([A-Za-z]+)\s*</p>", re.DOTALL)
-_SIGNAL_ICON_RE = re.compile(r"images/wifi-([a-z]+)\.svg")
-_MODEL_RE = re.compile(r'"mg_system_name"\s*:\s*"([^"]+)"')
-_SWITCH_ACCOUNTS_RE = re.compile(r'"switch_account"\s*:\s*(\[[^\]]*\])')
-
-# The portal stamps each timestamp with a US timezone abbreviation that already
-# encodes the DST state, so map straight to a fixed UTC offset. Re-deriving the
-# offset from a zone name + wall time (the old approach) was wrong for zones that
-# don't observe DST (Arizona stays MST year-round) and dropped valid abbrevs the
-# zone database doesn't key on (AST, ChST, SST).
-_TZ_OFFSETS = {
-    "EST": -5, "EDT": -4,
-    "CST": -6, "CDT": -5,
-    "MST": -7, "MDT": -6,
-    "PST": -8, "PDT": -7,
-    "AKST": -9, "AKDT": -8,
-    "HST": -10,
-    "AST": -4, "ADT": -3,
-    "ChST": 10, "SST": -11,
-}  # fmt: skip
-
-# Emergency event types that must never be masked by a newer routine entry
-# (heartbeat / cradle) sharing the same poll window.
-_CRITICAL_ALERTS = {"Fall", "SOS"}
-_CRITICAL_RE = re.compile(
-    r"\b(" + "|".join(sorted(_CRITICAL_ALERTS)) + r")\b", re.IGNORECASE
+# Portal card type -> event name. The fall and charging types were read from a live
+# account. The button types are the ones the portal's own code names; no real button
+# press has been seen, which is why _name_cards also catches unnamed emergencies.
+_EVENT_NAMES = {
+    "fall_detected": "Fall",
+    "button_pressed": "SOS",
+    "emergency_button_pressed": "SOS",
+    "on_charging": "On Cradle",
+    "off_charging": "Off Cradle",
+}
+_CRITICAL_TYPES = [k for k, name in _EVENT_NAMES.items() if name in CRITICAL_ALERTS]
+# Follow-up cards that end or call off an emergency rather than open one.
+_CALLED_OFF_RE = re.compile(
+    r"cancel|clear|declin|dismiss|resolv|closed|session_end|end_of_update|false|test",
+    re.IGNORECASE,
 )
 
-
-def critical_type(alert_type: object) -> str | None:
-    """Return the canonical critical type ("Fall" / "SOS") for a portal label.
-
-    Only "Heart Beat", "On Cradle" and "Off Cradle" have been seen in real data,
-    so the match is case-insensitive on whole words ("Fall Detected", "SOS
-    Pressed") rather than exact: a missed Fall costs far more than a routine event
-    misread as one. Labels that cancel or test an alert ("SOS Cancelled") and
-    non-string labels are never critical.
-    """
-    if not isinstance(alert_type, str) or _NOT_CRITICAL_RE.search(alert_type):
-        return None
-    if not (m := _CRITICAL_RE.search(alert_type)):
-        return None
-    return next(c for c in _CRITICAL_ALERTS if c.casefold() == m.group(1).casefold())
-
-
-def _unescape_js(raw: str) -> str:
-    """Decode the escapes of a JS string literal's body. latin-1 with
-    backslashreplace keeps a literal non-ASCII character intact; a bare utf-8
-    encode turns "Zoë" into mojibake."""
-    return raw.encode("latin-1", "backslashreplace").decode("unicode_escape")
-
-
-# Month lookup so timestamp parsing never depends on the host LC_TIME locale
-# (strptime's %b/%p reject 'May'/'AM' under a non-English locale, which would
-# silently wipe all location + alert data on non-US hosts).
-_MONTHS = {
-    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
-    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
-}  # fmt: skip
+# Sign-in errors only the user can fix. Any other refusal (a locked account, a rate
+# limit, a proxy's bare 401) is retried, so it cannot switch monitoring off until
+# someone re-enters a password that was right all along.
+_CREDENTIAL_ERRORS = ("invalid_credentials", "email_login_required")
 
 
 class AuthError(Exception):
@@ -107,95 +53,78 @@ class AuthError(Exception):
 
 
 class FetchError(Exception):
-    """Could not reach or parse a portal page."""
+    """Could not reach the portal, or could not read what it returned."""
 
 
 @dataclass(slots=True, frozen=True)
 class Location:
-    event: str
-    address: str
+    event: str | None  # what prompted the fix, e.g. "Heartbeat Check In"
+    address: str | None
     latitude: float
     longitude: float
     observed_at: datetime
-    observed_raw: str
+    observed_raw: str | None
 
 
 @dataclass(slots=True, frozen=True)
 class Alert:
-    """A discrete event from the device — Fall / SOS / On Cradle / Off Cradle / etc."""
+    """One event from the activity feed."""
 
-    type: str
+    type: str  # "Fall" / "SOS" / "On Cradle" / "Off Cradle" / "Other"
     observed_at: datetime
-    address: str | None = None
-    latitude: float | None = None
-    longitude: float | None = None
+    portal_type: str  # the portal's own name, e.g. "fall_detected"
+
+
+@dataclass(slots=True, frozen=True)
+class DeviceStatus:
+    model: str | None = None  # "MGMini-Pearl VZ"
+    battery_percent: int | None = None
+    signal_label: str | None = None  # "Good" / "Fair" / "Poor" / "None"
 
 
 @dataclass(slots=True, frozen=True)
 class Snapshot:
-    locations: list[Location] = field(default_factory=list)
-    battery_percent: int | None = None
-    battery_observed_at: datetime | None = None
-    charging: bool | None = None
-    signal_label: str | None = None  # "Good" / "Fair" / "Poor" / "None"
-    signal_slug: str | None = None  # "good" / "fair" / "poor" / "none"
+    alerts: tuple[Alert, ...] = ()  # newest first
+    status: DeviceStatus = DeviceStatus()
+    latest_location: Location | None = None
     steps_today: int | None = None
-    miles_today: float | None = None
-    calories_today: float | None = None
-    device_model: str | None = None  # "MGMini-Pearl VZ"
-    alerts: tuple[Alert, ...] = ()  # recent deviceStatus events, newest-first
     extra_recipients: int = 0  # care recipients beyond the tracked default
-
-    @property
-    def latest_location(self) -> Location | None:
-        return self.locations[0] if self.locations else None
+    feed_errors: tuple[str, ...] = ()  # why a feed other than alerts is missing
 
     @property
     def latest_alert(self) -> Alert | None:
         return self.alerts[0] if self.alerts else None
 
-
-def _parse_when(raw: str) -> datetime:
-    m = _WHEN_RE.search(raw)
-    if not m:
-        raise FetchError(f"unrecognized timestamp: {raw!r}")
-    mon, day, year, hour, minute, ampm, tz = m.groups()
-    if (month := _MONTHS.get(mon)) is None:
-        raise FetchError(f"unrecognized month in {raw!r}")
-    if (off := _TZ_OFFSETS.get(tz)) is None:
-        raise FetchError(f"unknown timezone abbreviation in {raw!r}")
-    # The regex matches digit ranges loosely (e.g. hour 13, day 32); validate the
-    # 12-hour clock by hand and let the datetime ctor reject impossible days.
-    h12, mi = int(hour), int(minute)
-    if not (1 <= h12 <= 12 and 0 <= mi <= 59):
-        raise FetchError(f"invalid timestamp components in {raw!r}")
-    hour24 = h12 % 12 + (12 if ampm == "PM" else 0)
-    try:
-        naive = datetime(int(year), month, int(day), hour24, mi)
-    except ValueError as err:
-        raise FetchError(f"invalid timestamp components in {raw!r}") from err
-    return naive.replace(tzinfo=timezone(timedelta(hours=off)))
+    @property
+    def charging(self) -> bool | None:
+        """Whether the last cradle event put the device on charge, or None when the
+        feed holds no cradle event."""
+        cradle = (a.type for a in self.alerts if a.type in {"On Cradle", "Off Cradle"})
+        last = next(cradle, None)
+        return None if last is None else last == "On Cradle"
 
 
-def _parse_utc(raw: str | None) -> datetime | None:
-    """Parse the portal's ``time_utc`` as an aware UTC datetime, accepting both
-    the second ('2026-05-12 01:31:24') and millisecond ('...14.060') forms the
-    portal emits; return None when absent or malformed."""
-    if not raw:
+@dataclass(slots=True, frozen=True)
+class _Account:
+    number: str
+    device: str | None
+    others: int
+
+
+def _parse_utc(raw: object) -> datetime | None:
+    """Parse a portal timestamp, which is UTC with or without an offset."""
+    if not isinstance(raw, str):
         return None
     try:
         parsed = datetime.fromisoformat(raw)
-    except (ValueError, TypeError):
+    except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _finite_float(val: Any) -> float | None:
-    """Coerce a portal value to a finite float, or None if absent / non-numeric /
-    non-finite. json.loads accepts bare Infinity/NaN literals, so the isfinite
-    check is what keeps them out of coords, battery, miles, and calories."""
-    # bool is an int subclass; float(True) == 1.0 would otherwise slip a JSON
-    # boolean through as a real-looking 0.0/1.0 coordinate or battery reading.
+    """Coerce a portal value to a finite float, or None. bool is an int subclass and
+    json accepts bare NaN/Infinity, so both are refused here."""
     if isinstance(val, bool):
         return None
     try:
@@ -205,248 +134,328 @@ def _finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def _alert_time(ev: dict[str, Any]) -> datetime | None:
-    """When a deviceStatus entry happened: the full-second ``time_utc`` if
-    present, else the local ``time_user_tz``, else None."""
-    if (utc := _parse_utc(ev.get("time_utc"))) is not None:
-        return utc
-    if isinstance(raw := ev.get("time_user_tz"), str) and raw:
-        try:
-            return _parse_when(raw)
-        except FetchError:
-            return None
-    return None
+def _text(val: object) -> str | None:
+    return (val.strip() or None) if isinstance(val, str) else None
 
 
-def _alert_type(ev: dict[str, Any]) -> str:
-    return t if isinstance(t := ev.get("type"), str) else "Unknown"
+def _card_time(card: dict[str, Any]) -> datetime | None:
+    return _parse_utc(card.get("display_at")) or _parse_utc(card.get("created_at"))
 
 
-def _alert_age_key(ev: dict[str, Any]) -> datetime:
-    """Sort key for deviceStatus entries; genuinely timeless entries sort oldest."""
-    return _alert_time(ev) or datetime.min.replace(tzinfo=UTC)
+def _emergency_id(card: dict[str, Any]) -> str | None:
+    return str(raw) if (raw := card.get("emergencyId")) else None
 
 
-def _build_alert(ev: dict[str, Any]) -> Alert | None:
-    """Build an Alert from a deviceStatus entry, or None if it has no usable
-    timestamp. A non-numeric coordinate nulls only that field."""
-    if (observed_at := _alert_time(ev)) is None:
-        return None
-    return Alert(
-        type=_alert_type(ev),
-        observed_at=observed_at,
-        address=ev.get("address"),
-        latitude=_finite_float(ev.get("latitude")),
-        longitude=_finite_float(ev.get("longitude")),
+def _is_emergency(card: dict[str, Any]) -> bool:
+    return (
+        card.get("group") == "emergency_event"
+        or _emergency_id(card) is not None
+        or card.get("type") in _CRITICAL_TYPES
     )
 
 
-def _parse_locations(html: str) -> list[Location]:
-    out: list[Location] = []
-    # Match each <strong>-led chunk on its own so a card missing a field cannot
-    # borrow the next card's address, coordinates and time.
-    chunks = re.split(r"(?=<strong>)", html)
-    matches = (m.groups() for chunk in chunks if (m := _CARD_RE.match(chunk)))
-    for event, address, lat, lon, when in matches:
+def _name_cards(cards: list[tuple[datetime, dict[str, Any]]]) -> list[Alert]:
+    """Name each card, oldest first.
+
+    An emergency whose opening card has a type this module does not know must still
+    alert, so the oldest card of any emergency that no known Fall or SOS card opened
+    is named one. The later cards of an opened emergency ("monitoring center
+    contacted") are follow-ups, not new emergencies.
+    """
+    opened = {
+        _emergency_id(card) for _, card in cards if card["type"] in _CRITICAL_TYPES
+    } - {None}
+    alerts = []
+    for when, card in sorted(cards, key=lambda c: c[0]):
+        kind, emergency = card["type"], _emergency_id(card)
+        name = _EVENT_NAMES.get(kind, OTHER_ALERT)
+        if (
+            name == OTHER_ALERT
+            and _is_emergency(card)
+            and emergency not in opened
+            and not _CALLED_OFF_RE.search(kind)
+        ):
+            name = "Fall" if "fall" in kind.lower() else "SOS"
+            if emergency:
+                opened.add(emergency)
+        alerts.append(Alert(name, when, kind))
+    return alerts
+
+
+def _parse_alerts(payload: Any) -> tuple[Alert, ...]:
+    """Read the activity feed. Anything other than a readable feed raises: an empty
+    alert list from a changed format would switch Fall / SOS detection off behind a
+    poll that looks healthy."""
+    if not isinstance(payload, dict) or payload.get("status") is not True:
+        raise FetchError("activity feed reported an error")
+    days = payload.get("items")
+    if not isinstance(days, list) or not all(
+        isinstance(day, dict) and isinstance(day.get("items"), list) for day in days
+    ):
+        raise FetchError("activity feed has no event list (format changed?)")
+    cards = [card for day in days for card in day["items"]]
+    readable = [
+        (when, card)
+        for card in cards
+        if isinstance(card, dict)
+        and isinstance(card.get("type"), str)
+        and (when := _card_time(card))
+    ]
+    if len(readable) < len(cards):
+        # One odd routine card is left out rather than stopping detection for as long
+        # as it stays in the feed. An emergency that cannot be read is never left out.
+        kept = [card for _, card in readable]
+        odd = [c for c in cards if isinstance(c, dict) and c not in kept]
+        if not kept or any(_is_emergency(c) for c in odd):
+            raise FetchError("activity feed events are unreadable (format changed?)")
+    # The feed also carries step goals, insights and the like, which are not events
+    # from the device.
+    events = [
+        (when, card)
+        for when, card in readable
+        if card.get("group") == "device_update"
+        or _is_emergency(card)
+        or card["type"] in _EVENT_NAMES
+    ]
+    return tuple(reversed(_name_cards(events)))
+
+
+def _parse_location(payload: Any) -> Location | None:
+    """Newest fix, or None for a device that has none (or cannot report one)."""
+    if not isinstance(payload, dict):
+        raise FetchError("location history is not an object")
+    if payload.get("supported") is False:
+        return None
+    if not isinstance(history := payload.get("locationHistory"), list):
+        raise FetchError("location history has no fixes list (format changed?)")
+    rows = [r for r in (payload.get("currentLocation"), *history) if r is not None]
+    fixes = [fix for row in rows if (fix := _parse_fix(row))]
+    if rows and not fixes:
+        raise FetchError("location history is unreadable (format changed?)")
+    return max(fixes, key=lambda fix: fix.observed_at, default=None)
+
+
+def _parse_fix(row: Any) -> Location | None:
+    if not isinstance(row, dict):
+        return None
+    latitude = _finite_float(row.get("latitude"))
+    longitude = _finite_float(row.get("longitude"))
+    observed_at = _parse_utc(row.get("timeUtc"))
+    if latitude is None or longitude is None or observed_at is None:
+        return None
+    return Location(
+        event=_text(row.get("sourceSignalDisplayName")),
+        address=_text(row.get("address")),
+        latitude=latitude,
+        longitude=longitude,
+        observed_at=observed_at,
+        observed_raw=_text(row.get("timeUserTz")),
+    )
+
+
+def _parse_status(payload: Any) -> DeviceStatus:
+    card = payload.get("primary") if isinstance(payload, dict) else None
+    if not isinstance(card, dict):
+        raise FetchError("device status has no primary device (format changed?)")
+    battery = b if isinstance(b := card.get("battery"), dict) else {}
+    signal = s if isinstance(s := card.get("signal"), dict) else {}
+    percent = _finite_float(battery.get("batteryValue"))
+    return DeviceStatus(
+        model=_text(card.get("title")),
+        battery_percent=(
+            int(percent) if percent is not None and 0 <= percent <= 100 else None
+        ),
+        signal_label=_text(signal.get("value")),
+    )
+
+
+def _parse_steps(payload: Any) -> int | None:
+    """Today's count. The portal answers "no reading yet today" with no body."""
+    if payload is None:
+        return None
+    if not isinstance(payload, dict) or "stepCount" not in payload:
+        raise FetchError("steps have no count (format changed?)")
+    steps = _finite_float(payload["stepCount"])
+    return None if steps is None else int(steps)
+
+
+def _read_account(body: Any) -> _Account:
+    """Pick the account to track from a successful sign-in reply."""
+    if not isinstance(body, dict):
+        raise FetchError("sign-in reply is not an object")
+    if body.get("requiresEmailVerification") is True:
+        raise FetchError(
+            "the portal wants to verify this account's email; "
+            f"sign in once at {BASE} in a browser"
+        )
+    accounts = body.get("accessibleAccounts")
+    accounts = [
+        a
+        for a in (accounts if isinstance(accounts, list) else [])
+        if isinstance(a, dict) and _text(a.get("accountNumber"))
+    ]
+    if not accounts:
+        raise FetchError("sign-in reply lists no accounts")
+    selected = body.get("selectedAccountNumber")
+    account = next((a for a in accounts if a["accountNumber"] == selected), accounts[0])
+    return _Account(
+        number=account["accountNumber"],
+        device=_text(account.get("deviceUdi")),
+        others=len(accounts) - 1,
+    )
+
+
+class PortalClient:
+    """One signed-in portal session, reused across polls until the portal ends it."""
+
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        *,
+        verify: SSLContext | bool,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._email = email
+        self._password = password
+        self._account: _Account | None = None
+        # Redirects are not followed: a moved portal must fail with the new host
+        # named, not hand credentials or a stray page to the parsers.
+        self._http = httpx.AsyncClient(
+            base_url=BASE,
+            headers={"User-Agent": UA, "Accept": "application/json"},
+            follow_redirects=False,
+            timeout=30.0,
+            verify=verify,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def fetch_snapshot(self) -> Snapshot:
+        """Read all feeds. Raises AuthError when the login is rejected, FetchError
+        when the activity feed cannot be read. The other feeds only cost their own
+        entities, so a broken step counter cannot stop Fall detection."""
         try:
-            out.append(
-                Location(
-                    event=event.strip(),
-                    address=address.strip(),
-                    latitude=float(lat),
-                    longitude=float(lon),
-                    observed_at=_parse_when(when),
-                    observed_raw=when.strip(),
+            account = self._account or await self._sign_in()
+            # shortcut: the newest 50 events, about a month at the rate seen live;
+            # page back with nextBefore if a device ever posts faster than that.
+            alerts = _parse_alerts(
+                await self._get(
+                    "activity feed",
+                    "accounts/{account}/activity",
+                    limit="50",
+                    timezone="UTC",
                 )
             )
-        except (ValueError, FetchError) as err:
-            _LOGGER.debug(
-                "skipping unparseable card (%s): %s", when, err
-            )  # pragma: no mutate
-    out.sort(key=lambda loc: loc.observed_at, reverse=True)
-    return out
+        except FetchError:
+            # Start the next poll from a clean sign-in, in case the session is what
+            # broke without the portal saying so.
+            self._account = None
+            raise
+        errors: list[str] = []
 
+        async def read[T](
+            feed: str, path: str, parse: Callable[[Any], T], default: T
+        ) -> T:
+            try:
+                return parse(await self._get(feed, path))
+            except FetchError as err:
+                errors.append(str(err))
+                return default
 
-def _parse_dashboard(payload: Any, device_model: str | None) -> dict[str, Any]:
-    """Return kwargs suitable for `Snapshot(**fields, locations=...)`."""
-    fields: dict[str, Any] = {"device_model": device_model}
-    if not isinstance(payload, dict):
-        # A non-object dashboard body (a JSON list, string, or bare null) would
-        # otherwise crash on payload.get(...); nothing to parse, return early.
-        return fields
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        # A 200 body of {"data": null} reaches here; treat as an empty dashboard.
-        data = {}
-    # Coerce to str: a present-but-non-string field (null, a number, a list)
-    # would otherwise reach re.search() and raise TypeError outside the guards.
-    ds = v if isinstance(v := data.get("html_device_status"), str) else ""
-    steps_html = v if isinstance(v := data.get("html_step_counting"), str) else ""
+        return Snapshot(
+            alerts=alerts,
+            status=await read(
+                "device status",
+                "accounts/{account}/device-status-cards",
+                _parse_status,
+                DeviceStatus(),
+            ),
+            latest_location=(
+                await read(
+                    "location history",
+                    "device/{device}/location-history",
+                    _parse_location,
+                    None,
+                )
+                if account.device
+                else None
+            ),
+            steps_today=await read(
+                "steps", "accounts/{account}/track/steps/today", _parse_steps, None
+            ),
+            extra_recipients=account.others,
+            feed_errors=tuple(errors),
+        )
 
-    if m := _BATTERY_RE.search(ds):
+    async def _sign_in(self) -> _Account:
+        self._account = None
+        self._http.cookies.clear()
+        reply = await self._request(
+            "sign-in",
+            "POST",
+            "/api/auth/signin",
+            json={"email": self._email, "password": self._password},
+        )
+        if not reply.is_success:
+            try:
+                body = reply.json()
+            except ValueError:
+                body = None
+            code = body.get("error") if isinstance(body, dict) else None
+            if code in _CREDENTIAL_ERRORS:
+                raise AuthError("login rejected — check email/password")
+            raise FetchError(f"sign-in returned status {reply.status_code} ({code})")
+        self._account = _read_account(self._json("sign-in", reply))
+        return self._account
+
+    async def _get(self, feed: str, path: str, **params: str) -> Any:
+        """GET one feed for the signed-in account, signing in again if the session
+        has ended. None means the portal has nothing for it."""
+        account = self._account or await self._sign_in()
+        reply = await self._get_once(account, feed, path, params)
+        if reply.status_code == 401:
+            account = await self._sign_in()
+            reply = await self._get_once(account, feed, path, params)
+        if reply.status_code in {204, 404}:
+            return None
+        if reply.status_code != 200:
+            raise FetchError(f"{feed} returned status {reply.status_code}")
+        return self._json(feed, reply)
+
+    async def _get_once(
+        self, account: _Account, feed: str, path: str, params: dict[str, str]
+    ) -> httpx.Response:
+        url = "/api/uap/" + path.format(
+            account=quote(account.number, safe=""),
+            device=quote(account.device or "", safe=""),
+        )
+        return await self._request(feed, "GET", url, params=params)
+
+    async def _request(
+        self, what: str, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        # `what` rather than the URL goes in every message: the URLs carry the
+        # account number and device id, and messages reach logs and repairs.
         try:
-            bi = json.loads(m.group(1))
-            if isinstance(bi, dict):
-                pct = _finite_float(bi.get("battery_percentage"))
-                val = int(pct) if pct is not None and 0 <= pct <= 100 else None
-                if pct is not None and val is None:
-                    _LOGGER.debug(
-                        "battery_percentage out of range: %s", pct
-                    )  # pragma: no mutate
-                # Only record the reading's timestamp when the reading itself was
-                # accepted, so a dropped value doesn't leave a dangling observed_at.
-                if val is not None:
-                    fields["battery_percent"] = val
-                    if t := bi.get("time_user_tz"):
-                        fields["battery_observed_at"] = _parse_when(t)
-        except (ValueError, TypeError, FetchError) as err:
-            _LOGGER.debug("batteryInfo unparseable: %s", err)  # pragma: no mutate
+            reply = await self._http.request(method, url, **kwargs)
+        except (httpx.HTTPError, OSError) as err:
+            raise FetchError(f"{what} failed: {type(err).__name__}") from err
+        if reply.next_request is not None:
+            raise FetchError(f"{what} redirected to {reply.next_request.url.host}")
+        return reply
 
-    # A non-empty dashboard fragment without a parseable deviceStatus block is
-    # portal markup drift. Raise so the coordinator counts it toward the
-    # portal-unreachable repair instead of reporting a healthy, alert-less poll
-    # while Fall/SOS detection is silently off. An empty fragment stays legal.
-    m = _DEVICE_STATUS_RE.search(ds)
-    if m is None and ds.strip():
-        raise FetchError("dashboard has no deviceStatus block (markup changed?)")
-    if m:
+    @staticmethod
+    def _json(what: str, reply: httpx.Response) -> Any:
         try:
-            # raw_decode stops at the end of the array, so a "];" inside a
-            # string value cannot truncate it the way a regex bound would.
-            parsed, _ = json.JSONDecoder().raw_decode(ds, m.end())
+            return reply.json()
         except ValueError as err:
-            raise FetchError(f"deviceStatus is not valid JSON: {err}") from err
-        # Keep only object entries: a stray null/scalar element in an otherwise
-        # valid array must not crash the sort or the cradle scan below.
-        alerts = [ev for ev in parsed if isinstance(ev, dict)]
-        # Don't trust portal ordering — sort newest-first by timestamp so charging
-        # reflects the most recent cradle transition and latest_alert is newest.
-        alerts.sort(key=_alert_age_key, reverse=True)
-        for ev in alerts:
-            t = _alert_type(ev)
-            if t in {"On Cradle", "Off Cradle"}:
-                fields["charging"] = t == "On Cradle"
-                break
-        # No cradle event in the window ⇒ leave charging None (unknown) rather
-        # than asserting a definitive "not charging".
-        # Expose the full recent-alerts list (newest-first) so the event entity
-        # can fire each genuinely-new event and prioritise Fall/SOS itself,
-        # without a single latest_alert slot masking one event with another.
-        if built := tuple(a for ev in alerts if (a := _build_alert(ev)) is not None):
-            fields["alerts"] = built
-
-    if m := _SIGNAL_LABEL_RE.search(ds):
-        fields["signal_label"] = m.group(1).strip()
-    if m := _SIGNAL_ICON_RE.search(ds):
-        fields["signal_slug"] = m.group(1)
-
-    if m := _STEPS_RE.search(steps_html):
-        try:
-            steps = json.loads(_unescape_js(m.group(1)))
-        except (ValueError, TypeError) as err:
-            _LOGGER.debug("todaysSteps unparseable: %s", err)  # pragma: no mutate
-            steps = None
-        if isinstance(steps, dict):
-            # Parse each field independently so one bad sub-field (a decimal
-            # string, Infinity, NaN) drops only itself, not the whole reading.
-            if (s := _finite_float(steps.get("totalSteps"))) is not None:
-                fields["steps_today"] = int(s)
-            if (mi := _finite_float(steps.get("totalMiles"))) is not None:
-                fields["miles_today"] = mi
-            if (cal := _finite_float(steps.get("totalCalories"))) is not None:
-                fields["calories_today"] = cal
-
-    return fields
-
-
-async def fetch_snapshot(
-    client: httpx.AsyncClient,
-    email: str,
-    password: str,
-) -> Snapshot:
-    """Log in once and pull both feeds in a single session.
-
-    Takes an externally-owned, cookie-stateful ``httpx.AsyncClient`` (the
-    coordinator builds one with HA's cached ``client_context()`` SSL context and
-    ``follow_redirects=True``). Caller owns closing it; we just borrow it.
-    """
-    headers = {"User-Agent": UA}
-    r = await client.get(BASE + "/", headers=headers)
-    r.raise_for_status()
-    m = _CSRF_RE.search(r.text)
-    if not m:
-        raise FetchError("no CSRF field on login page")
-    rp = await client.post(
-        BASE + "/ajax_handlers/account/login",
-        data={"ci_csrf_token": m.group(1), "user_name": email, "password": password},
-        headers={
-            **headers,
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": BASE + "/",
-        },
-    )
-    # Transient upstream failures on the login endpoint are not credential
-    # problems — surface them as FetchError so the coordinator retries instead
-    # of forcing the user into a reauth flow.
-    if rp.status_code == 429 or rp.status_code >= 500:
-        raise FetchError(f"login endpoint returned status {rp.status_code}")
-    if rp.status_code == 401:
-        raise AuthError("login rejected — check email/password")
-    try:
-        login = rp.json()
-    except json.JSONDecodeError as err:
-        # A 200 carrying an HTML maintenance page is a transient portal issue,
-        # not a credential rejection — don't force the user into a reauth flow.
-        raise FetchError("login XHR returned non-JSON") from err
-    # Only a 401, or a 200 whose body says error, is a credential rejection. Any
-    # other status (400, 403, 404) is the portal misbehaving, so retry rather than
-    # stop polling and demand a reauth.
-    if rp.status_code == 200 and (
-        not isinstance(login, dict) or login.get("error", True)
-    ):
-        raise AuthError("login rejected — check email/password")
-    if rp.status_code != 200:
-        raise FetchError(f"login endpoint returned status {rp.status_code}")
-
-    accounts = await client.get(BASE + "/account-lists", headers=headers)
-    model_match = _MODEL_RE.search(accounts.text)
-    device_model = model_match.group(1) if model_match else None
-    extra_recipients = 0
-    if m := _SWITCH_ACCOUNTS_RE.search(accounts.text):
-        try:
-            extra = json.loads(m.group(1))
-            extra_recipients = len(extra) if isinstance(extra, list) else 0
-        except ValueError as err:
-            _LOGGER.debug(
-                "switch_account payload unparseable: %s", err
-            )  # pragma: no mutate
-
-    dash = await client.get(
-        BASE + "/ajax_handlers/Account/dashboard/",
-        headers={
-            **headers,
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": BASE + "/dashboard",
-        },
-    )
-    # Check status before parsing: a 4xx/5xx that still carries a JSON body would
-    # otherwise yield a "successful" snapshot with every dashboard field None,
-    # masking an outage as healthy. Symmetric with the history check below.
-    if dash.status_code != 200:
-        raise FetchError(f"dashboard XHR returned status {dash.status_code}")
-    try:
-        dash_json = dash.json()
-    except json.JSONDecodeError as err:
-        raise FetchError("dashboard XHR returned non-JSON") from err
-
-    hist = await client.get(BASE + "/managedcare/location-history", headers=headers)
-    if hist.status_code != 200 or "Recent Locations" not in hist.text:
-        raise FetchError(f"history page not rendered (status {hist.status_code})")
-
-    # An empty list is legitimate for a brand-new device that hasn't phoned home
-    # yet — let entities expose None until data arrives instead of wedging setup.
-    return Snapshot(
-        locations=_parse_locations(hist.text),
-        extra_recipients=extra_recipients,
-        **_parse_dashboard(dash_json, device_model),
-    )
+            raise FetchError(f"{what} returned non-JSON") from err

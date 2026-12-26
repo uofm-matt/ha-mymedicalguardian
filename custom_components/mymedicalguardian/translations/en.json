@@ -29,7 +29,7 @@
     },
     "error": {
       "invalid_auth": "Login was rejected. Check the email and password.",
-      "cannot_connect": "Could not reach mymedicalguardian.com or parse the response.",
+      "cannot_connect": "Could not reach app.medicalguardian.com or read the response.",
       "unknown": "Unexpected error — see the Home Assistant log."
     },
     "abort": {
@@ -80,7 +80,7 @@
   "issues": {
     "portal_unreachable": {
       "title": "MyGuardian portal unreachable",
-      "description": "The MyMedicalGuardian Tracker integration could not reach the caregiver portal for over 24 hours (last error: {reason}). Verify that mymedicalguardian.com is up, that your home network has internet, and that your MyGuardian account is still active. If the portal works in a browser but this integration can't fetch, please [open an issue]({issue_url}) and attach the diagnostics download."
+      "description": "The MyMedicalGuardian Tracker integration could not reach the caregiver portal for over an hour (last error: {reason}). **Fall and SOS alerts from this integration are off until it recovers.** Check that you can sign in at app.medicalguardian.com in a browser and that your home network has internet. If the portal works in a browser but this integration can't fetch, please [open an issue]({issue_url}) and attach the diagnostics download."
     }
   }
 }

@@ -3,7 +3,6 @@
 import logging
 from datetime import datetime, timedelta
 
-import httpx
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
@@ -13,28 +12,27 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util.dt import utcnow
 from homeassistant.util.ssl import client_context
 
-from .api import AuthError, FetchError, Snapshot, fetch_snapshot
+from .api import AuthError, FetchError, PortalClient, Snapshot
 from .const import CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_MIN, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 ISSUE_PORTAL_UNREACHABLE = "portal_unreachable"
-PORTAL_UNREACHABLE_AFTER = timedelta(hours=24)
+# Fall / SOS alerts are off for as long as polls fail, so say so within the hour.
+PORTAL_UNREACHABLE_AFTER = timedelta(hours=1)
 ISSUE_URL = "https://github.com/uofm-matt/ha-mymedicalguardian/issues"
 # Keyed by entry_id in hass.data so the first-failure timestamp survives the
 # coordinator being recreated on every ConfigEntryNotReady setup retry —
-# otherwise the 24h repair issue could never fire when the portal is down at
-# initial setup.
+# otherwise the repair issue could never fire when the portal is down at initial
+# setup.
 _FAILURE_STORE = f"{DOMAIN}_first_failures"
 
 
 class MGCoordinator(DataUpdateCoordinator[Snapshot]):
-    """Polls mymedicalguardian.com and exposes the latest snapshot.
+    """Polls the caregiver portal and exposes the latest snapshot.
 
-    Owns its own ``httpx.AsyncClient`` rather than borrowing HA's shared one:
-    the login flow is cookie-stateful (login → cookie → fetch → cookie cleared)
-    and depends on ``follow_redirects=True``, neither of which the shared
-    client guarantees. Closed cleanly in ``async_shutdown``.
+    Owns its portal client rather than borrowing HA's shared httpx client, because
+    the session lives in cookies. Closed in ``async_shutdown``.
     """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -46,18 +44,17 @@ class MGCoordinator(DataUpdateCoordinator[Snapshot]):
             name=DOMAIN,
             update_interval=timedelta(minutes=minutes),
         )
-        self._email: str = entry.data[CONF_EMAIL]
-        self._password: str = entry.data[CONF_PASSWORD]
         # Pass HA's cached SSL context so constructing the client never builds an
         # SSLContext on the event loop (a blocking disk read in newer httpx).
-        self._client = httpx.AsyncClient(
-            verify=client_context(), follow_redirects=True, timeout=30.0
+        self._client = PortalClient(
+            entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD], verify=client_context()
         )
         self._entry_id = entry.entry_id
         # Per-entry issue id so two accounts (two config entries) don't collide
         # on a single domain-wide repair issue.
         self._issue_id = f"{ISSUE_PORTAL_UNREACHABLE}_{entry.entry_id}"
         self._warned_multi_account = False
+        self._feed_errors: tuple[str, ...] = ()
 
     @property
     def _first_failure_at(self) -> datetime | None:
@@ -73,11 +70,8 @@ class MGCoordinator(DataUpdateCoordinator[Snapshot]):
             store[self._entry_id] = value
 
     async def _async_update_data(self) -> Snapshot:
-        # Login produces a session cookie; clear stale cookies before each
-        # poll so a previous session's state can't carry over.
-        self._client.cookies.clear()
         try:
-            snap = await fetch_snapshot(self._client, self._email, self._password)
+            snap = await self._client.fetch_snapshot()
         except AuthError as err:
             # Auth failure proves the portal is reachable, so any pending
             # portal-unreachable repair issue is no longer relevant.
@@ -86,8 +80,8 @@ class MGCoordinator(DataUpdateCoordinator[Snapshot]):
                 translation_domain=DOMAIN,
                 translation_key="auth_failed",
             ) from err
-        except (FetchError, httpx.HTTPError, OSError) as err:
-            reason = str(err) or type(err).__name__
+        except FetchError as err:
+            reason = str(err)
             self._record_failure(reason)
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -95,6 +89,15 @@ class MGCoordinator(DataUpdateCoordinator[Snapshot]):
                 translation_placeholders={"reason": reason},
             ) from err
         self._clear_portal_unreachable()
+        if snap.feed_errors != self._feed_errors:
+            # On change only, so a feed that stays down is not logged every poll.
+            self._feed_errors = snap.feed_errors
+            if snap.feed_errors:
+                _LOGGER.warning(
+                    "Some portal data is missing: %s. Fall / SOS detection is not "
+                    "affected",
+                    "; ".join(snap.feed_errors),
+                )
         if snap.extra_recipients and not self._warned_multi_account:
             # Once per coordinator lifetime, not every poll.
             self._warned_multi_account = True
@@ -118,7 +121,7 @@ class MGCoordinator(DataUpdateCoordinator[Snapshot]):
             DOMAIN,
             self._issue_id,
             is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
+            severity=ir.IssueSeverity.ERROR,
             translation_key=ISSUE_PORTAL_UNREACHABLE,
             translation_placeholders={"reason": reason, "issue_url": ISSUE_URL},
         )

@@ -22,7 +22,7 @@ def _snapshot_with_location_age(minutes: int) -> Snapshot:
         observed_at=utcnow() - timedelta(minutes=minutes),
         observed_raw="x",
     )
-    return Snapshot(locations=[loc])
+    return Snapshot(latest_location=loc)
 
 
 async def _setup(hass, snapshot, options=None) -> None:
@@ -35,7 +35,7 @@ async def _setup(hass, snapshot, options=None) -> None:
     )
     entry.add_to_hass(hass)
     with patch(
-        "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(return_value=snapshot),
     ):
         await hass.config_entries.async_setup(entry.entry_id)

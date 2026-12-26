@@ -4,6 +4,7 @@ Triggered from Settings → Devices & Services → MyMedicalGuardian Tracker
 → ⋮ → Download diagnostics. Useful when filing bug reports.
 """
 
+from dataclasses import asdict
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -29,37 +30,24 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
     entry: MGConfigEntry,
 ) -> dict[str, Any]:
-    snap = entry.runtime_data.data
+    # runtime_data is unset while setup is being retried, which is when the portal
+    # is down and this file is most wanted.
+    coordinator = getattr(entry, "runtime_data", None)
+    snap = coordinator.data if coordinator else None
     snapshot: dict[str, Any] = {}
     if snap is not None:
         snapshot = {
-            "battery_percent": snap.battery_percent,
+            "device_model": snap.status.model,
+            "battery_percent": snap.status.battery_percent,
+            "signal_label": snap.status.signal_label,
             "charging": snap.charging,
-            "signal_label": snap.signal_label,
-            "signal_slug": snap.signal_slug,
             "steps_today": snap.steps_today,
-            "miles_today": snap.miles_today,
-            "calories_today": snap.calories_today,
-            "device_model": snap.device_model,
-            "locations_count": len(snap.locations),
-            "latest_location": {
-                "event": snap.latest_location.event,
-                "observed_raw": snap.latest_location.observed_raw,
-                "latitude": snap.latest_location.latitude,
-                "longitude": snap.latest_location.longitude,
-                "address": snap.latest_location.address,
-            }
-            if snap.latest_location
-            else None,
-            "latest_alert": {
-                "type": snap.latest_alert.type,
-                "observed_at": snap.latest_alert.observed_at.isoformat(),
-                "address": snap.latest_alert.address,
-                "latitude": snap.latest_alert.latitude,
-                "longitude": snap.latest_alert.longitude,
-            }
-            if snap.latest_alert
-            else None,
+            "feed_errors": list(snap.feed_errors),
+            "alerts_count": len(snap.alerts),
+            "latest_alert": asdict(snap.latest_alert) if snap.latest_alert else None,
+            "latest_location": (
+                asdict(snap.latest_location) if snap.latest_location else None
+            ),
         }
 
     return async_redact_data(
@@ -67,9 +55,16 @@ async def async_get_config_entry_diagnostics(
             "entry": {
                 "title": entry.title,
                 "version": entry.version,
+                "state": entry.state.value,
+                "reason": entry.reason,
                 "data": dict(entry.data),
                 "options": dict(entry.options),
             },
+            "last_error": (
+                str(coordinator.last_exception)
+                if coordinator and coordinator.last_exception
+                else None
+            ),
             "snapshot": snapshot,
         },
         TO_REDACT,

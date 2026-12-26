@@ -1,14 +1,23 @@
-"""Coordinator tests — failure tracking + repair-issue lifecycle."""
+"""Coordinator tests — login wiring, failure tracking and the repair issue."""
 
+import logging
 from datetime import timedelta
+from functools import partial
 from unittest.mock import AsyncMock, patch
 
+import httpx
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.mymedicalguardian.api import AuthError, FetchError, Snapshot
+from custom_components.mymedicalguardian.api import (
+    AuthError,
+    FetchError,
+    PortalClient,
+    Snapshot,
+)
 from custom_components.mymedicalguardian.const import DOMAIN
 from custom_components.mymedicalguardian.coordinator import (
     ISSUE_PORTAL_UNREACHABLE,
@@ -17,6 +26,9 @@ from custom_components.mymedicalguardian.coordinator import (
     async_cleanup_entry,
 )
 
+from .fixtures import ACTIVITY, EMAIL, PASSWORD, FakePortal
+
+FETCH = "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot"
 ENTRY_DATA = {
     CONF_NAME: "Mom",
     CONF_EMAIL: "test@example.com",
@@ -36,7 +48,7 @@ class TestRepairIssueLifecycle:
     async def test_first_failure_does_not_create_issue(self, hass):
         coord = await _make_coordinator(hass)
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(side_effect=FetchError("transient")),
         ):
             await coord.async_refresh()
@@ -50,7 +62,7 @@ class TestRepairIssueLifecycle:
         long_ago = utcnow() - PORTAL_UNREACHABLE_AFTER - timedelta(minutes=1)
         coord._first_failure_at = long_ago
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(side_effect=FetchError("still down")),
         ):
             await coord.async_refresh()
@@ -74,7 +86,7 @@ class TestRepairIssueLifecycle:
         coord._first_failure_at = utcnow() - timedelta(hours=48)
 
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(return_value=Snapshot()),
         ):
             await coord.async_refresh()
@@ -85,14 +97,14 @@ class TestRepairIssueLifecycle:
 
     async def test_first_failure_persists_across_coordinator_recreation(self, hass):
         # ConfigEntryNotReady retries recreate the coordinator; the first-failure
-        # time must survive so the 24h repair issue can eventually fire.
+        # time must survive so the repair issue can eventually fire.
         entry = MockConfigEntry(
             domain=DOMAIN, unique_id="test@example.com", data=ENTRY_DATA
         )
         entry.add_to_hass(hass)
         coord1 = MGCoordinator(hass, entry)
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(side_effect=FetchError("down")),
         ):
             await coord1.async_refresh()
@@ -118,7 +130,7 @@ class TestRepairIssueLifecycle:
         coord._first_failure_at = utcnow() - timedelta(hours=48)
 
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(side_effect=AuthError("password changed")),
         ):
             await coord.async_refresh()
@@ -148,7 +160,7 @@ class TestRepairIssueLifecycle:
         c1._first_failure_at = utcnow() - timedelta(hours=48)
         c2._first_failure_at = utcnow() - timedelta(hours=48)
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(side_effect=FetchError("down")),
         ):
             await c1.async_refresh()
@@ -161,7 +173,7 @@ class TestRepairIssueLifecycle:
 
         # c1's portal recovers; c2's issue must survive.
         with patch(
-            "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+            "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
             AsyncMock(return_value=Snapshot()),
         ):
             await c1.async_refresh()
@@ -190,3 +202,96 @@ class TestRepairIssueLifecycle:
         assert coord._first_failure_at is None
         # The orphaned repair issue is gone too.
         assert ir.async_get(hass).async_get_issue(DOMAIN, coord._issue_id) is None
+
+
+def _portal_client(portal: FakePortal):
+    return patch(
+        "custom_components.mymedicalguardian.coordinator.PortalClient",
+        partial(PortalClient, transport=portal.transport),
+    )
+
+
+async def _set_up(hass, portal: FakePortal) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=EMAIL,
+        title="Mom",
+        data={CONF_NAME: "Mom", CONF_EMAIL: EMAIL, CONF_PASSWORD: PASSWORD},
+    )
+    entry.add_to_hass(hass)
+    with _portal_client(portal):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+async def test_entities_show_what_the_portal_sent(hass):
+    # Whole path: stored login -> portal -> entities. The fake portal refuses any
+    # other email and password, so a swapped pair cannot load.
+    entry = await _set_up(hass, FakePortal())
+
+    assert entry.state is ConfigEntryState.LOADED
+    tracker = hass.states.get("device_tracker.mom_location").attributes
+    assert (tracker["latitude"], tracker["longitude"]) == (39.7817, -89.6501)
+    assert tracker["address"] == "123 Main St, Springfield, IL 62701, USA"
+    assert hass.states.get("sensor.mom_battery").state == "95"
+    assert hass.states.get("sensor.mom_steps_today").state == "1875"
+    assert hass.states.get("sensor.mom_event").state == "Heartbeat Check In"
+    assert hass.states.get("sensor.mom_last_seen").state == "2026-05-12T14:21:56+00:00"
+    signal = hass.states.get("sensor.mom_signal")
+    assert (signal.state, signal.attributes["slug"]) == ("Good", "good")
+    assert hass.states.get("binary_sensor.mom_charging").state == "off"
+
+
+async def test_rejected_login_starts_reauth(hass):
+    portal = FakePortal()
+    portal.sign_in = httpx.Response(401, json={"error": "invalid_credentials"})
+    entry = await _set_up(hass, portal)
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert [f["context"]["source"] for f in hass.config_entries.flow.async_progress()]
+    assert entry.async_get_active_flows(hass, {"reauth"})
+
+
+async def test_dropped_connection_fails_the_poll_and_recovers(hass):
+    portal = FakePortal()
+    good = portal.replies[ACTIVITY]
+    entry = await _set_up(hass, portal)
+    coordinator = entry.runtime_data
+
+    portal.replies[ACTIVITY] = httpx.ReadTimeout("slow")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert coordinator._first_failure_at is not None
+
+    portal.replies[ACTIVITY] = good
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is True
+    assert coordinator._first_failure_at is None
+
+
+async def test_repair_is_raised_after_one_hour_of_failures(hass, freezer):
+    coord = await _make_coordinator(hass)
+    registry = ir.async_get(hass)
+    with patch(FETCH, AsyncMock(side_effect=FetchError("down"))):
+        await coord.async_refresh()
+        freezer.tick(timedelta(minutes=59))
+        await coord.async_refresh()
+        assert registry.async_get_issue(DOMAIN, coord._issue_id) is None
+        freezer.tick(timedelta(minutes=1))
+        await coord.async_refresh()
+    issue = registry.async_get_issue(DOMAIN, coord._issue_id)
+    assert issue.severity is ir.IssueSeverity.ERROR
+
+
+async def test_failing_side_feed_is_logged_once(hass, caplog):
+    coord = await _make_coordinator(hass)
+    bad, good = Snapshot(feed_errors=("steps returned status 500",)), Snapshot()
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(FETCH, AsyncMock(side_effect=[bad, bad, good, bad])),
+    ):
+        for _ in range(4):
+            await coord.async_refresh()
+    logged = [r for r in caplog.messages if "missing: steps returned status 500" in r]
+    assert len(logged) == 2  # once when it broke, once when it broke again

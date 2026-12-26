@@ -28,7 +28,7 @@ async def test_setup_then_unload_round_trip(hass):
     entry.add_to_hass(hass)
 
     with patch(
-        "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(return_value=Snapshot()),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
@@ -71,7 +71,7 @@ async def test_setup_with_empty_snapshot_does_not_wedge(hass):
 
     empty = Snapshot()  # no locations, no battery, no alerts
     with patch(
-        "custom_components.mymedicalguardian.coordinator.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(return_value=empty),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)

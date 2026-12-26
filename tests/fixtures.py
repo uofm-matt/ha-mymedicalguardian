@@ -1,277 +1,133 @@
-"""Test data fixtures — minimal HTML/JSON capturing the portal shapes we parse."""
+"""A fake portal: synthetic replies in the shapes the live one returns."""
 
-LOGIN_PAGE_HTML = """
-<html><body>
-<form id="form_login" action="/ajax_handlers/account/login" method="post">
-  <input type="hidden" name="ci_csrf_token" value="">
-  <input type="text" name="user_name">
-  <input type="password" name="password">
-  <button type="submit">Sign in</button>
-</form>
-</body></html>
-"""
+import json
+from typing import Any
 
-LOGIN_OK_JSON = '{"message":"Login successful!","error":false,"status":200,"data":{}}'
-LOGIN_BAD_JSON = '{"message":"Bad creds","error":true,"status":401}'
+import httpx
 
-ACCOUNT_LISTS_HTML = """
-<html><body>
-<script>
-let mixPanelAccountDetails = {"current_account":{"mg_system_name":"MGMini-Pearl VZ"},"switch_account":[]};
-</script>
-</body></html>
-"""
+EMAIL, PASSWORD = "user@example.com", "correct horse"
+ACCOUNT, DEVICE = "1000/001", "(01)00000000000000(21)TE/ST"
 
-ACCOUNT_LISTS_MULTI_HTML = ACCOUNT_LISTS_HTML.replace(
-    '"switch_account":[]',
-    '"switch_account":[{"id":"123","mg_system_name":"MGMini-Pearl VZ"}]',
-)
+SIGN_IN = "/api/auth/signin"
+ACTIVITY = f"/api/uap/accounts/{ACCOUNT}/activity"
+STATUS = f"/api/uap/accounts/{ACCOUNT}/device-status-cards"
+STEPS = f"/api/uap/accounts/{ACCOUNT}/track/steps/today"
+LOCATION = f"/api/uap/device/{DEVICE}/location-history"
 
-HISTORY_PAGE_HTML = """
-<html><body>
-<h4>Recent Locations</h4>
-<ul class="timeline">
-  <li>
-    <span class="timeline_span one_digit">1</span>
-    <div class="mb-1"><strong>Heart Beat</strong></div>
-    <div class="mb-1">123 Main St, Springfield, IL 62701, USA</div>
-    <div class="mb-1">39.7817, -89.6501</div>
-    <div class="text-muted">May 12, 2026 10:44 AM EDT</div>
-  </li>
-  <li>
-    <span class="timeline_span one_digit">2</span>
-    <div class="mb-1"><strong>Heart Beat</strong></div>
-    <div class="mb-1">456 Oak Ave, Springfield, IL 62701, USA</div>
-    <div class="mb-1">39.7820, -89.6504</div>
-    <div class="text-muted">May 12, 2026 09:44 AM EDT</div>
-  </li>
-</ul>
-</body></html>
-"""
 
-HISTORY_PAGE_HTML_BAD_ROW = """
-<html><body>
-<h4>Recent Locations</h4>
-<ul class="timeline">
-  <li>
-    <div class="mb-1"><strong>Heart Beat</strong></div>
-    <div class="mb-1">123 Main St</div>
-    <div class="mb-1">42.0, -84.0</div>
-    <div class="text-muted">May 12, 2026 10:44 AM ZZZ</div>
-  </li>
-  <li>
-    <div class="mb-1"><strong>Heart Beat</strong></div>
-    <div class="mb-1">456 Other</div>
-    <div class="mb-1">42.1, -84.1</div>
-    <div class="text-muted">May 12, 2026 11:44 AM EDT</div>
-  </li>
-</ul>
-</body></html>
-"""
+def account(number: str = ACCOUNT, device: str | None = DEVICE) -> dict[str, Any]:
+    return {"accountNumber": number, "deviceUdi": device}
 
-# /ajax_handlers/Account/dashboard/ payload — only the fields we actually parse
-DASHBOARD_JSON_FULL = {
-    "data": {
-        "html_device_status": """
-            <h4>BATTERY</h4>
-            const batteryInfo = {"battery_percentage":"60","time_user_tz":"May 11, 2026 10:44 PM EDT","charging_state":null};
-            deviceStatus = [
-                {"time_utc":"2026-05-12 01:31:24","type":"On Cradle","address":"123 Main St, Springfield, IL 62701, USA","latitude":"39.7817","longitude":"-89.6501","time_user_tz":"May 11, 2026 09:31 PM EDT"},
-                {"time_utc":"2026-05-11 02:00:00","type":"Off Cradle","time_user_tz":"May 10, 2026 10:00 PM EDT"}
-            ];
-            <img src="https://www.mymedicalguardian.com/assets/images/wifi-good.svg">
-            <h4 class="sys-card-head">SIGNAL</h4>
-            <p>Good</p>
-        """,
-        "html_step_counting": (
-            "let todaysSteps = JSON.parse('"
-            r"{\"totalSteps\":1929,\"totalCalories\":0.41,\"totalMiles\":0.83}"
-            "');"
-        ),
+
+def signed_in(*accounts: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {
+        "success": True,
+        "accessibleAccounts": list(accounts) or [account()],
+        "selectedAccountNumber": ACCOUNT,
+        **extra,
     }
-}
 
-DASHBOARD_JSON_BATTERY_FLOAT_STRING = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"60.5","time_user_tz":"May 11, 2026 10:44 PM EDT"};'
-            "deviceStatus = [];"
-        ),
-        "html_step_counting": "",
+
+def card(
+    kind: str,
+    at: str = "2026-05-12T14:44:05.0000000Z",
+    *,
+    group: str = "device_update",
+    emergency: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "group": group,
+        "type": kind,
+        "display_at": at,
+        "created_at": at,
+        "emergencyId": emergency,
+        **extra,
     }
-}
 
-DASHBOARD_JSON_NO_CRADLE = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"100","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            "deviceStatus = [];"
-        ),
-        "html_step_counting": "",
+
+def emergency(kind: str, at: str = "2026-05-12T14:44:05Z", eid: str | None = "e1"):
+    return card(kind, at, group="emergency_event", emergency=eid)
+
+
+def activity(*cards: Any) -> dict[str, Any]:
+    return {"status": True, "items": [{"title": "Today", "items": list(cards)}]}
+
+
+def fix(at: str = "2026-05-12 14:21:56.817", **extra: Any) -> dict[str, Any]:
+    return {
+        "timeUtc": at,
+        "address": "123 Main St, Springfield, IL 62701, USA",
+        "latitude": "39.7817",
+        "longitude": "-89.6501",
+        "sourceSignalDisplayName": "Heartbeat Check In",
+        "timeUserTz": "May 12, 2026 10:21 AM EDT",
+        **extra,
     }
-}
 
-DASHBOARD_JSON_OFF_CRADLE = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"95","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"time_utc":"2026-05-12 13:44:00","type":"Off Cradle","time_user_tz":"May 12, 2026 09:44 AM EDT"}];'
-        ),
-        "html_step_counting": "",
+
+def locations(*fixes: Any, current: Any = None) -> dict[str, Any]:
+    return {
+        "supported": True,
+        "currentLocation": current,
+        "locationHistory": list(fixes),
     }
-}
 
-# battery_percentage outside 0..100 must be dropped, not surfaced verbatim.
-DASHBOARD_JSON_BATTERY_OUT_OF_RANGE = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"250","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            "deviceStatus = [];"
-        ),
-        "html_step_counting": "",
+
+def status(**card_fields: Any) -> dict[str, Any]:
+    return {
+        "primary": {
+            "title": "MGMini-Pearl VZ",
+            "battery": {"value": "95%", "batteryValue": 95},
+            "signal": {"value": "Good"},
+            **card_fields,
+        }
     }
-}
 
-# A real alert whose entry omits time_user_tz but carries full-second time_utc;
-# latest_alert must still be built (falling back to time_utc).
-DASHBOARD_JSON_ALERT_NO_USER_TZ = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"80","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"time_utc":"2026-05-12 14:44:30","type":"Fall",'
-            '"address":"123 Main St","latitude":"42.0","longitude":"-84.0"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
 
-# Two distinct alerts in the same wall-clock minute (different seconds); the
-# newest by time_utc (SOS at :50) must win and carry second-resolution time.
-DASHBOARD_JSON_SAME_MINUTE_ALERTS = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"80","time_user_tz":"May 12, 2026 10:44 AM EDT"};'
-            "deviceStatus = ["
-            '{"time_utc":"2026-05-12 14:44:05","type":"Fall","time_user_tz":"May 12, 2026 10:44 AM EDT"},'
-            '{"time_utc":"2026-05-12 14:44:50","type":"SOS","time_user_tz":"May 12, 2026 10:44 AM EDT"}'
-            "];"
-        ),
-        "html_step_counting": "",
-    }
-}
+class FakePortal:
+    """Serves the feeds to a signed-in client, and 401 to anyone else."""
 
-# A null element mixed into an otherwise-valid deviceStatus array must not crash
-# the sort or cradle scan; the real alert still parses.
-DASHBOARD_JSON_DEVICESTATUS_NULL_ELEM = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            "deviceStatus = [null, "
-            '{"time_utc":"2026-05-12 14:44:30","type":"Fall","time_user_tz":"May 12, 2026 10:44 AM EDT"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
+    def __init__(self) -> None:
+        self.replies: dict[str, Any] = {
+            ACTIVITY: activity(card("off_charging")),
+            STATUS: status(),
+            STEPS: {"stepCount": 1875},
+            LOCATION: locations(fix()),
+        }
+        self.sign_in: Any = signed_in()
+        self.requests: list[httpx.Request] = []
+        self.session = 0
 
-# A Fall whose latitude is a non-numeric string: the alert must still be built
-# (so the event fires), with only the bad coordinate nulled out.
-DASHBOARD_JSON_ALERT_BAD_LATLON = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"time_utc":"2026-05-12 14:44:30","type":"Fall",'
-            '"address":"123 Main St","latitude":"unknown","longitude":"-84.0"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
+    @property
+    def paths(self) -> list[str]:
+        return [r.url.path for r in self.requests]
 
-# todaysSteps that deserializes to a non-dict (a list) must not crash.
-DASHBOARD_JSON_STEPS_NONDICT = {
-    "data": {
-        "html_device_status": "",
-        "html_step_counting": "let todaysSteps = JSON.parse('[1,2,3]');",
-    }
-}
+    def end_session(self) -> None:
+        self.session += 1
 
-# A Fall masked by a newer routine Heart Beat in the same window: latest_alert
-# must still surface the Fall, not the newer heartbeat.
-DASHBOARD_JSON_CRITICAL_MASKED = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            "deviceStatus = ["
-            '{"time_utc":"2026-05-12 14:46:00","type":"Heart Beat","time_user_tz":"May 12, 2026 10:46 AM EDT"},'
-            '{"time_utc":"2026-05-12 14:44:30","type":"Fall","time_user_tz":"May 12, 2026 10:44 AM EDT"}'
-            "];"
-        ),
-        "html_step_counting": "",
-    }
-}
+    def _reply(self, reply: Any, **kwargs: Any) -> httpx.Response:
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, httpx.Response):
+            return reply
+        return httpx.Response(200, json=reply, **kwargs)
 
-# battery_percentage as a JSON Infinity literal (json.loads accepts it) must be
-# dropped via OverflowError, not crash the whole poll.
-DASHBOARD_JSON_BATTERY_INFINITY = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":Infinity,"time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            "deviceStatus = [];"
-        ),
-        "html_step_counting": "",
-    }
-}
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path == SIGN_IN:
+            sent = json.loads(request.content)
+            if sent != {"email": EMAIL, "password": PASSWORD}:
+                return httpx.Response(401, json={"error": "invalid_credentials"})
+            return self._reply(
+                self.sign_in,
+                headers={"set-cookie": f"uap_session=s{self.session}; Path=/"},
+            )
+        if request.headers.get("cookie") != f"uap_session=s{self.session}":
+            return httpx.Response(401, json={"kind": "auth"})
+        return self._reply(self.replies.get(path, httpx.Response(404, json={})))
 
-# An alert whose time_utc carries milliseconds must keep sub-second resolution.
-DASHBOARD_JSON_ALERT_MILLIS_UTC = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"time_utc":"2026-05-12 14:44:30.500","type":"Fall",'
-            '"time_user_tz":"May 12, 2026 10:44 AM EDT"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
-
-# An alert entry with an out-of-range time_user_tz and no time_utc must be
-# skipped (FetchError swallowed), not crash the whole parse.
-DASHBOARD_JSON_ALERT_BAD_TIMESTAMP = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"type":"Fall","time_user_tz":"May 12, 2026 13:44 AM EDT"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
-
-# Present-but-null html fields (not absent) must not crash the regex .search().
-DASHBOARD_JSON_FIELDS_NULL = {
-    "data": {"html_device_status": None, "html_step_counting": None}
-}
-
-# A Fall whose latitude is a JSON Infinity literal must keep the alert with the
-# non-finite coordinate nulled.
-DASHBOARD_JSON_ALERT_INF_COORD = {
-    "data": {
-        "html_device_status": (
-            'const batteryInfo = {"battery_percentage":"70","time_user_tz":"May 12, 2026 09:44 AM EDT"};'
-            'deviceStatus = [{"time_utc":"2026-05-12 14:44:30","type":"Fall",'
-            '"latitude":Infinity,"longitude":"-84.0"}];'
-        ),
-        "html_step_counting": "",
-    }
-}
-
-# A decimal-string totalSteps and a non-finite totalMiles: steps parse, miles
-# drop, calories survive — one bad sub-field must not discard the others.
-DASHBOARD_JSON_STEPS_MIXED = {
-    "data": {
-        "html_device_status": "",
-        "html_step_counting": (
-            "let todaysSteps = JSON.parse('"
-            r"{\"totalSteps\":\"1929.0\",\"totalMiles\":Infinity,\"totalCalories\":0.41}"
-            "');"
-        ),
-    }
-}
+    @property
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self)

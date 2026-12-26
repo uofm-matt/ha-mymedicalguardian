@@ -4,7 +4,6 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-import httpx
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -16,7 +15,7 @@ from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.util.ssl import client_context
 
-from .api import AuthError, FetchError, fetch_snapshot
+from .api import AuthError, FetchError, PortalClient
 from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL_MIN,
@@ -38,14 +37,12 @@ REAUTH_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): str})
 
 async def _validate(email: str, password: str) -> str | None:
     """Return None on success, or an error key for the form."""
-    async with httpx.AsyncClient(
-        verify=client_context(), follow_redirects=True, timeout=30.0
-    ) as client:
+    async with PortalClient(email, password, verify=client_context()) as client:
         try:
-            await fetch_snapshot(client, email, password)
+            await client.fetch_snapshot()
         except AuthError:
             return "invalid_auth"
-        except (FetchError, httpx.HTTPError, OSError):
+        except FetchError:
             return "cannot_connect"
         except Exception:
             _LOGGER.exception("Unexpected exception validating MyGuardian login")

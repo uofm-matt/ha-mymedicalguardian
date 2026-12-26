@@ -1,5 +1,6 @@
 """Config / reauth / reconfigure flow tests."""
 
+from functools import partial
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import SOURCE_USER
@@ -7,8 +8,15 @@ from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.mymedicalguardian.api import AuthError, FetchError, Snapshot
+from custom_components.mymedicalguardian.api import (
+    AuthError,
+    FetchError,
+    PortalClient,
+    Snapshot,
+)
 from custom_components.mymedicalguardian.const import DOMAIN
+
+from .fixtures import EMAIL, PASSWORD, FakePortal
 
 USER_INPUT = {
     CONF_NAME: "Mom",
@@ -19,21 +27,21 @@ USER_INPUT = {
 
 def _mock_fetch_ok():
     return patch(
-        "custom_components.mymedicalguardian.config_flow.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(return_value=Snapshot()),
     )
 
 
 def _mock_fetch_auth_error():
     return patch(
-        "custom_components.mymedicalguardian.config_flow.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(side_effect=AuthError("bad creds")),
     )
 
 
 def _mock_fetch_connect_error():
     return patch(
-        "custom_components.mymedicalguardian.config_flow.fetch_snapshot",
+        "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot",
         AsyncMock(side_effect=FetchError("server down")),
     )
 
@@ -131,6 +139,33 @@ class TestReauthFlow:
             )
         assert result["type"] == FlowResultType.FORM
         assert result["errors"] == {"base": "invalid_auth"}
+
+
+async def test_flows_sign_in_with_what_was_typed(hass, bypass_setup_fixture):
+    # The fake portal accepts one email and password, so this fails if a flow swaps
+    # them or checks the stored password instead of the new one.
+    portal = FakePortal()
+    typed = {CONF_NAME: "Mom", CONF_EMAIL: EMAIL, CONF_PASSWORD: PASSWORD}
+    with patch(
+        "custom_components.mymedicalguardian.config_flow.PortalClient",
+        partial(PortalClient, transport=portal.transport),
+    ):
+        flow = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        created = await hass.config_entries.flow.async_configure(flow["flow_id"], typed)
+        assert created["type"] == FlowResultType.CREATE_ENTRY
+
+        entry = MockConfigEntry(
+            domain=DOMAIN, unique_id="old", data={**typed, CONF_PASSWORD: "outdated"}
+        )
+        entry.add_to_hass(hass)
+        flow = await entry.start_reauth_flow(hass)
+        done = await hass.config_entries.flow.async_configure(
+            flow["flow_id"], {CONF_PASSWORD: PASSWORD}
+        )
+    assert done["reason"] == "reauth_successful"
+    assert entry.data[CONF_PASSWORD] == PASSWORD
 
 
 class TestReconfigureFlow:

@@ -22,18 +22,26 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    async_fire_time_changed,
     mock_restore_cache_with_extra_data,
 )
 
-from custom_components.mymedicalguardian.api import Alert, Snapshot
+from custom_components.mymedicalguardian.api import (
+    CRITICAL_ALERTS,
+    Alert,
+    FetchError,
+    Location,
+    Snapshot,
+)
 from custom_components.mymedicalguardian.const import DOMAIN
 from custom_components.mymedicalguardian.event import (
     ALERT_TYPES,
+    EVENT_TYPES,
     OTHER_ALERT,
     MGAlertEvent,
 )
 
-FETCH = "custom_components.mymedicalguardian.coordinator.fetch_snapshot"
+FETCH = "custom_components.mymedicalguardian.api.PortalClient.fetch_snapshot"
 
 ENTRY_DATA = {
     CONF_NAME: "Mom",
@@ -43,13 +51,8 @@ ENTRY_DATA = {
 
 
 def _alert(when: datetime, atype: str = "Fall") -> Alert:
-    return Alert(
-        type=atype,
-        observed_at=when,
-        address="123 Main St",
-        latitude=42.0,
-        longitude=-84.0,
-    )
+    name = atype if atype in EVENT_TYPES else OTHER_ALERT
+    return Alert(type=name, observed_at=when, portal_type=atype)
 
 
 def _snap(*alerts: Alert) -> Snapshot:
@@ -80,9 +83,7 @@ def _event_type(hass):
 
 
 def test_critical_alerts_are_known_types():
-    from custom_components.mymedicalguardian.api import _CRITICAL_ALERTS
-
-    assert set(ALERT_TYPES) >= _CRITICAL_ALERTS
+    assert set(ALERT_TYPES) >= CRITICAL_ALERTS
 
 
 async def test_no_fire_for_alert_present_at_setup(hass):
@@ -100,7 +101,10 @@ async def test_no_fire_for_alert_present_at_setup(hass):
 
 async def test_fires_for_new_alert_after_setup(hass):
     entry = _entry(hass)
-    fake = AsyncMock(side_effect=[Snapshot(), _snap(_after_setup("Fall"))])
+    seen_at = datetime(2026, 5, 12, 14, 0, tzinfo=UTC)
+    place = Location("Heartbeat", "123 Main St", 42.0, -84.0, seen_at, "raw")
+    fall = Snapshot(alerts=(_after_setup("Fall"),), latest_location=place)
+    fake = AsyncMock(side_effect=[Snapshot(), fall])
     with patch(FETCH, fake):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -112,7 +116,12 @@ async def test_fires_for_new_alert_after_setup(hass):
     state = hass.states.get("event.mom_alert")
     assert state.attributes["event_type"] == "Fall"
     assert state.attributes["address"] == "123 Main St"
-    assert state.attributes["location"] == {"latitude": 42.0, "longitude": -84.0}
+    # The last known fix, with its own time: it can be older than the Fall.
+    assert state.attributes["location"] == {
+        "latitude": 42.0,
+        "longitude": -84.0,
+        "observed_at": seen_at.isoformat(),
+    }
 
 
 async def test_does_not_refire_same_alert(hass):
@@ -297,25 +306,6 @@ async def test_restart_does_not_replay_routine_newer_than_late_fall(hass):
     state = hass.states.get("event.mom_alert")
     assert state.attributes["event_type"] == "Fall"
     assert state.state == beat_at.isoformat(timespec="milliseconds")
-
-
-async def test_unrecognized_critical_label_fires_as_fall(hass):
-    # Only Heart Beat / cradle labels are verified against the real portal, so a
-    # Fall labelled "Fall Detected" must still fire at critical priority.
-    base = utcnow() + timedelta(minutes=5)
-    fall = _alert(base.replace(second=5), "fall detected")
-    beat = _alert(base.replace(second=40), "Heart Beat")
-    entry = _entry(hass)
-    fake = AsyncMock(side_effect=[Snapshot(), _snap(beat, fall)])
-    with patch(FETCH, fake):
-        await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
-        await entry.runtime_data.async_refresh()
-        await hass.async_block_till_done()
-
-    state = hass.states.get("event.mom_alert")
-    assert state.attributes["event_type"] == "Fall"
-    assert state.attributes["alert_type"] == "fall detected"
 
 
 async def test_no_phantom_for_stale_alert_on_later_poll(hass):
@@ -514,8 +504,6 @@ async def test_new_same_minute_alert_fires_after_v101_marker(hass):
 
 
 async def test_goes_unavailable_when_coordinator_fails(hass):
-    from custom_components.mymedicalguardian.api import FetchError
-
     entry = _entry(hass)
     fake = AsyncMock(
         side_effect=[_snap(_after_setup("Fall")), FetchError("portal down")]
@@ -599,7 +587,7 @@ async def test_late_fall_after_restart_fires_and_fired_alerts_do_not_replay(hass
         observed_at=beat.observed_at.isoformat(),
         fired_through=beat.observed_at.isoformat(),
         fired_floor=t.isoformat(),
-        fired=[["Heart Beat", beat.observed_at.isoformat()]],
+        handled=[["Heart Beat", beat.observed_at.isoformat()]],
     )
     entry = _entry(hass)
     await _setup(hass, entry, [_snap(beat), _snap(beat, fall)])
@@ -615,7 +603,8 @@ async def test_restart_with_fired_list_does_not_replay_fired_critical(hass):
         hass,
         observed_at=beat.observed_at.isoformat(),
         fired_through=beat.observed_at.isoformat(),
-        fired=[
+        fired_floor=(t - timedelta(minutes=1)).isoformat(),
+        handled=[
             ["Fall", fall.observed_at.isoformat()],
             ["Heart Beat", beat.observed_at.isoformat()],
         ],
@@ -637,7 +626,8 @@ async def test_restored_future_observed_at_does_not_block_real_alert(hass):
         hass,
         observed_at=skewed.isoformat(),
         fired_through=now.isoformat(),
-        fired=[["Heart Beat", skewed.isoformat()]],
+        fired_floor=now.isoformat(),
+        handled=[["Heart Beat", skewed.isoformat()]],
     )
     fall = _alert(now + timedelta(minutes=10), "Fall")
     entry = _entry(hass)
@@ -671,7 +661,8 @@ async def test_malformed_fired_list_entries_are_ignored(hass, fires):
         hass,
         observed_at=t.isoformat(),
         fired_through=t.isoformat(),
-        fired=[["only-one"], 5, [1, "x"], ["Heart Beat", "not-a-date"]],
+        fired_floor=(t - timedelta(hours=1)).isoformat(),
+        handled=[["only-one"], 5, [1, "x"], ["Heart Beat", "not-a-date"]],
     )
     entry = _entry(hass)
     await _setup(hass, entry, [_snap(beat)])
@@ -780,6 +771,24 @@ async def test_late_fall_still_fires_after_a_real_restart(hass, freezer, fires):
     assert datetime.fromisoformat(attrs["fired_through"]) == beat.observed_at
 
 
+@pytest.mark.parametrize(("minutes", "expected"), [(179, ["Fall"]), (181, [])])
+async def test_restart_looks_back_three_hours_for_a_late_fall(
+    hass, fires, minutes, expected
+):
+    mark = datetime(2026, 5, 12, 14, 0, 0, tzinfo=UTC)
+    _restored(
+        hass,
+        observed_at=mark.isoformat(),
+        fired_through=mark.isoformat(),
+        fired_floor=(mark - timedelta(days=1)).isoformat(),
+        handled=[],
+    )
+    entry = _entry(hass)
+    await _setup(hass, entry, [_snap(_alert(mark - timedelta(minutes=minutes)))])
+
+    assert fires == expected
+
+
 async def test_late_fall_fires_after_restart_behind_many_newer_alerts(
     hass, freezer, fires
 ):
@@ -836,53 +845,53 @@ async def test_stored_list_holds_only_the_lookback_window(hass, freezer):
     await _poll(hass, entry, _snap(late, early))
 
     attrs = hass.states.get("event.mom_alert").attributes
-    assert attrs["fired"] == [["Heart Beat", late.observed_at.isoformat()]]
+    assert attrs["handled"] == [["Heart Beat", late.observed_at.isoformat()]]
 
 
-def _restored_from_1_0_2(hass, beat):
-    stamp = beat.observed_at.isoformat()
+@pytest.mark.parametrize("floor", [{}, {"fired_floor": "2026-12-15T10:00:00+00:00"}])
+async def test_upgrade_from_the_retired_portal_does_not_replay(hass, fires, floor):
+    # 1.0.2 and 1.0.3 stored a list keyed on the old portal's labels. The new feed
+    # reports the same events, to the second, under other names: the last one must
+    # not go out again, and a Fall from during the outage must.
+    last = datetime(2026, 12, 15, 13, 25, 59, tzinfo=UTC)
+    stamp = last.isoformat()
     _restored(
-        hass, observed_at=stamp, fired_through=stamp, fired=[["Heart Beat", stamp]]
+        hass,
+        alert_type="Fall Detected",
+        observed_at=stamp,
+        fired_through=stamp,
+        fired=[["Fall Detected", stamp]],
+        **floor,
+    )
+    # The old portal may have dropped the fraction of a second the new one reports.
+    same = Alert("Fall", last.replace(microsecond=665000), "fall_detected")
+    earlier = Alert("Fall", last - timedelta(hours=1), "fall_detected")
+    during = Alert("Fall", last + timedelta(days=2), "fall_detected_later")
+    entry = _entry(hass)
+    await _setup(hass, entry, [_snap(during, same, earlier)])
+
+    assert fires == ["fall_detected_later"]
+
+
+async def test_emergency_renamed_between_polls_fires_once(hass, fires):
+    # An unnamed emergency fires as SOS; when its Fall card arrives a poll later the
+    # first card becomes a follow-up, and must not go out a second time.
+    when = utcnow() + timedelta(minutes=5)
+    first = Alert("SOS", when, "event_activated")
+    renamed = Alert("Other", when, "event_activated")
+    fall = Alert("Fall", when - timedelta(minutes=1), "fall_detected")
+    entry = _entry(hass)
+    await _setup(
+        hass, entry, [Snapshot(), _snap(first), _snap(renamed, fall), _snap(renamed)]
     )
 
-
-async def test_late_fall_fires_after_restart_from_1_0_2_state(hass, fires):
-    # 1.0.2 stored the fired list without a floor. A late Fall and an already
-    # handled one look the same from that state, and a missed Fall costs more
-    # than a repeated one, so that one restart keeps the full 3 hour lookback.
-    t = datetime(2026, 5, 12, 14, 0, 0, tzinfo=UTC)
-    beat = _alert(t + timedelta(minutes=10), "Heart Beat")
-    fall = _alert(t + timedelta(minutes=5), "Fall")
-    _restored_from_1_0_2(hass, beat)
-    entry = _entry(hass)
-    await _setup(hass, entry, [_snap(beat), _snap(beat, fall)])
-
-    assert fires == ["Fall"]
-
-
-async def test_state_stored_by_1_0_2_can_repeat_an_alert_once_and_never_again(
-    hass, fires
-):
-    # The cost of that choice: an alert from behind 1.0.2's baseline can fire
-    # once more on the restart that reads its state. The floor stored from then
-    # on stops any further replay.
-    t = datetime(2026, 5, 12, 12, 0, 0, tzinfo=UTC)
-    beat = _alert(t, "Heart Beat")
-    old_fall = _alert(t - timedelta(hours=1), "Fall")
-    _restored_from_1_0_2(hass, beat)
-    entry = _entry(hass)
-    await _setup(hass, entry, [_snap(beat, old_fall)])
-    assert fires == ["Fall"]
-
-    await _reload(hass, entry, [_snap(beat, old_fall), _snap(beat, old_fall)])
-
-    assert fires == ["Fall"]
+    assert fires == ["event_activated", "fall_detected"]
 
 
 async def test_non_string_restore_values_are_ignored(hass, fires):
     t = datetime(2026, 5, 12, 12, 0, 0, tzinfo=UTC)
     _restored(
-        hass, observed_at=t.isoformat(), fired_through=5, fired_floor=["x"], fired=[]
+        hass, observed_at=t.isoformat(), fired_through=5, fired_floor=["x"], handled=[]
     )
     entry = _entry(hass)
     fall = _alert(t + timedelta(minutes=1), "Fall")
@@ -895,9 +904,9 @@ async def test_non_string_restore_values_are_ignored(hass, fires):
 @pytest.mark.parametrize(
     "stored",
     [
-        {"fired_floor": "2026-05-12T11:00:00", "fired": []},
-        {"fired": [["Heart Beat", "2026-05-12T11:00:00"]]},
-        {"fired_through": "2026-05-12T12:00:00", "fired": []},
+        {"fired_floor": "2026-05-12T11:00:00", "handled": []},
+        {"handled": [["Heart Beat", "2026-05-12T11:00:00"]]},
+        {"fired_through": "2026-05-12T12:00:00", "handled": []},
     ],
     ids=["naive-floor", "naive-fired-entry", "naive-mark"],
 )
@@ -915,21 +924,35 @@ async def test_naive_restore_stamps_are_read_as_utc(hass, fires, stored):
     assert fires == ["Fall"]
 
 
-async def test_readme_automation_delivers_both_criticals_of_one_poll(hass):
-    # Runs the README's own example automation against a notify that takes a
-    # moment. Without `mode: queued` Home Assistant skips the second run
-    # ("Already running") and one of two emergencies never notifies.
+def _readme_automation(heading: str) -> dict:
     readme = (Path(__file__).parent.parent / "README.md").read_text()
-    section = readme.split("### Notify on Fall / SOS", 1)[1]
-    automation = yaml.safe_load(section.split("```yaml", 1)[1].split("```", 1)[0])
-    titles: list[str] = []
+    section = readme.split(f"### {heading}", 1)[1]
+    return yaml.safe_load(section.split("```yaml", 1)[1].split("```", 1)[0])
 
-    async def slow_notify(call):
-        await asyncio.sleep(0.05)
-        titles.append(call.data["title"])
 
-    hass.services.async_register("notify", "family_group", slow_notify)
-    assert await async_setup_component(hass, "automation", {"automation": automation})
+async def _run_automation(
+    hass, heading: str, service: str, *, takes: float = 0
+) -> list[dict]:
+    sent: list[dict] = []
+
+    async def notify(call):
+        await asyncio.sleep(takes)
+        sent.append(call.data)
+
+    hass.services.async_register("notify", service, notify)
+    assert await async_setup_component(
+        hass, "automation", {"automation": _readme_automation(heading)}
+    )
+    return sent
+
+
+async def test_readme_automation_delivers_both_criticals_of_one_poll(hass):
+    # Runs the README's own example against a notify that takes a moment. Without
+    # `mode: queued` Home Assistant skips the second run ("Already running") and one
+    # of two emergencies never notifies.
+    sent = await _run_automation(
+        hass, "Notify on Fall / SOS", "family_group", takes=0.05
+    )
     base = utcnow() + timedelta(minutes=5)
     fall = _alert(base.replace(second=30), "Fall")
     sos = _alert(base.replace(second=50), "SOS")
@@ -938,7 +961,55 @@ async def test_readme_automation_delivers_both_criticals_of_one_poll(hass):
     await asyncio.sleep(0.3)
     await hass.async_block_till_done()
 
-    assert [title.split()[1] for title in titles] == ["Fall", "SOS"]
+    assert [data["title"].split()[1] for data in sent] == ["Fall", "SOS"]
+
+
+async def test_readme_automation_does_not_repeat_an_old_emergency(hass, freezer):
+    # An outage and a reload both write the last event's state again. Neither is a
+    # new emergency.
+    sent = await _run_automation(hass, "Notify on Fall / SOS", "family_group")
+    start = utcnow()
+    fall = _snap(_alert(start + timedelta(minutes=5), "Fall"))
+    entry = _entry(hass)
+    await _setup(hass, entry, [Snapshot(), fall])
+    await hass.async_block_till_done()
+    assert len(sent) == 1
+
+    for minutes in (20, 40):
+        freezer.move_to(start + timedelta(minutes=minutes))
+        with patch(FETCH, AsyncMock(side_effect=FetchError("down"))):
+            await entry.runtime_data.async_refresh()
+            await hass.async_block_till_done()
+        await _poll(hass, entry, fall)
+    freezer.move_to(start + timedelta(minutes=60))
+    await _reload(hass, entry, [fall])
+    await hass.async_block_till_done()
+
+    assert len(sent) == 1
+
+
+async def test_readme_automation_announces_a_fall_found_after_an_outage(hass):
+    sent = await _run_automation(hass, "Notify on Fall / SOS", "family_group")
+    entry = _entry(hass)
+    fall = _snap(_after_setup("Fall"))
+    await _setup(hass, entry, [Snapshot(), FetchError("down"), fall])
+    await hass.async_block_till_done()
+
+    assert len(sent) == 1
+
+
+async def test_readme_stale_data_alarm_fires_in_a_portal_outage(hass, freezer):
+    sent = await _run_automation(hass, "Stale-data alarm", "me")
+    start = utcnow()
+    place = Location("Heartbeat", "123 Main St", 42.0, -84.0, start, None)
+    entry = _entry(hass)
+    await _setup(hass, entry, [Snapshot(latest_location=place), FetchError("down")])
+    assert hass.states.get("binary_sensor.mom_online").state == "unavailable"
+    freezer.move_to(start + timedelta(hours=2, minutes=5))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert len(sent) == 1
 
 
 @pytest.fixture

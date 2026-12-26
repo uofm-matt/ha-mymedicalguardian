@@ -5,9 +5,11 @@
 [![Validate](https://github.com/uofm-matt/ha-mymedicalguardian/actions/workflows/validate.yaml/badge.svg)](https://github.com/uofm-matt/ha-mymedicalguardian/actions/workflows/validate.yaml)
 [![License](https://img.shields.io/github/license/uofm-matt/ha-mymedicalguardian)](LICENSE)
 
-A Home Assistant integration that turns the [MyGuardian caregiver portal](https://www.mymedicalguardian.com/) into HA entities — **location, battery, signal, daily steps, on-cradle state, and event-bus alerts on Fall / SOS** — for caregivers monitoring a loved one with a [Medical Guardian](https://www.medicalguardian.com/) wearable.
+A Home Assistant integration that turns the [Medical Guardian caregiver portal](https://app.medicalguardian.com/) into HA entities — location, battery, signal, daily steps, on-cradle state, and event-bus alerts on Fall / SOS — for caregivers monitoring a loved one with a [Medical Guardian](https://www.medicalguardian.com/) wearable.
 
-> **Unofficial.** Not affiliated with or endorsed by Medical Guardian. There is no public MG API; this integration logs in with your caregiver-portal credentials and scrapes the server-rendered pages. See [Troubleshooting](#troubleshooting--filing-issues) if it ever stops working.
+> **Unofficial.** Not affiliated with or endorsed by Medical Guardian. There is no public MG API; this integration signs in with your caregiver-portal credentials and reads the same private JSON API the portal's own web app uses. See [Troubleshooting](#troubleshooting--filing-issues) if it ever stops working.
+
+> **Do not make this your only alert.** Medical Guardian can change its portal at any time, and did in December 2026: versions before 1.1.0 stopped working and could not report a Fall or SOS. Keep Medical Guardian's own text and email alerts switched on, and set up the [stale-data alarm](#stale-data-alarm) below.
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=uofm-matt&repository=ha-mymedicalguardian&category=integration) [![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start?domain=mymedicalguardian)
 
@@ -17,18 +19,18 @@ A Home Assistant integration that turns the [MyGuardian caregiver portal](https:
 
 - Shows the wearer on the HA **Map** card
 - Powers a **Person** entity (use their photo as the map marker, build automations on their state)
-- Fires HA bus events on `Fall`, `SOS`, `On Cradle`, `Off Cradle` (etc.) for instant automation
+- Fires HA bus events on `Fall`, `SOS`, `On Cradle` and `Off Cradle` for automation within one poll
 - Exposes battery %, cell signal label, daily step count, online/charging state — so you can dashboard or alert on any of them
 
 ## Supported devices
 
-The integration is agnostic to which Medical Guardian device you have — it reads whatever the caregiver portal shows. Confirmed working:
+The integration is agnostic to which Medical Guardian device you have — it reads whatever the caregiver portal shows.
 
-| Device | Portal model string | Notes |
-|---|---|---|
-| MG Mini (Pearl VZ) | `MGMini-Pearl VZ` | Step counts populated; hourly heartbeat |
-| MG Mobile 2.0 | `MGMobile2` | Heartbeat, no step data |
-| Classic Guardian | `MGClassic` | Static unit; battery only, no GPS heartbeats |
+| Device | Portal model string | Confirmed on the new portal (1.1.0) | Notes |
+|---|---|---|---|
+| MG Mini (Pearl VZ) | `MGMini-Pearl VZ` | Yes | Step counts populated; hourly heartbeat |
+| MG Mobile 2.0 | `MGMobile2` | Not yet | Heartbeat, no step data |
+| Classic Guardian | `MGClassic` | Not yet | Static unit; battery only, no GPS heartbeats |
 
 If you have a different model and it works (or doesn't), please [open an issue](https://github.com/uofm-matt/ha-mymedicalguardian/issues) with the portal's model string from Diagnostics — happy to add it here.
 
@@ -39,22 +41,23 @@ The integration creates one **device** per configured account (named whatever yo
 | Entity | Class | What |
 |---|---|---|
 | `device_tracker.<title>_location` | `device_tracker` | Latest GPS coords; state is the matching zone or `not_home` |
-| `sensor.<title>_event` | `sensor` | Most recent event type — `Heart Beat`, `SOS`, `Fall`, `Manual Test`, `Power On` |
+| `sensor.<title>_event` | `sensor` | What prompted the latest location fix, in the portal's words, e.g. `Heartbeat Check In` |
 | `sensor.<title>_last_seen` | `sensor` (timestamp) | When the latest observation was recorded — renders as "5 min ago" |
 | `sensor.<title>_battery` | `sensor` (battery, %) | Device battery percentage |
 | `sensor.<title>_signal` | `sensor` (diagnostic) | Cell signal label — `"Good"`, `"Fair"`, `"Poor"`, or the literal string `"None"` |
-| `sensor.<title>_steps_today` | `sensor` (total_increasing) | Step count for the day. Extra attrs: `miles`, `calories` |
+| `sensor.<title>_steps_today` | `sensor` (total_increasing) | Step count for the day |
 | `binary_sensor.<title>_online` | `binary_sensor` (connectivity) | `on` if a heartbeat arrived recently (≥90 min, and never less than the poll interval + 30 min) |
 | `binary_sensor.<title>_charging` | `binary_sensor` (battery_charging) | `on` while the device sits on its charging cradle |
-| `event.<title>_alert` | `event` | Fires on each new alert: `Heart Beat`, `On Cradle`, `Off Cradle`, `Fall`, `SOS`, `Manual Test`, `Power On`. Use this (not `sensor.<title>_event`'s state change) to automate on Fall/SOS |
+| `event.<title>_alert` | `event` | Fires on each new event: `Fall`, `SOS`, `On Cradle`, `Off Cradle`, or `Other` with the portal's own name in the `alert_type` attribute. Use this (not `sensor.<title>_event`'s state change) to automate on Fall/SOS |
 
 ## Privacy
 
 This integration tracks a person's location, behaviour, and biometrics — please read this **before** you install:
 
-- **Credentials** — your MyGuardian email + password are stored in HA's standard config-entry storage (plain JSON under `/config/.storage/`, protected by your filesystem's permissions). They are not logged and never leave HA except in the outbound POST to `mymedicalguardian.com/ajax_handlers/account/login`.
-- **No third parties** — the integration only talks to `mymedicalguardian.com`. No telemetry, no analytics, no cloud sync.
+- **Credentials** — your MyGuardian email + password are stored in HA's standard config-entry storage (plain JSON under `/config/.storage/`, protected by your filesystem's permissions). They are not logged and never leave HA except in the outbound sign-in request to `app.medicalguardian.com`.
+- **No third parties** — the integration only talks to `app.medicalguardian.com`. No telemetry, no analytics, no cloud sync.
 - **HA recorder** — every entity-state change is persisted by HA's recorder. By default that's 10 days, configurable via `recorder.purge_keep_days`. Persisted data includes the wearer's coordinates, address strings as MG geocoded them, event types, battery level, signal label, step count, and timestamps. If your HA database is exfiltrated, that history goes with it.
+- **Logs** — the integration's own messages never include the account number or device id. Home Assistant's `httpx` logger prints full request URLs, which do, if you raise it to `info`.
 - **HA event bus / Logbook** — the `event.<title>_alert` entity emits Fall / SOS / Cradle events. The event data carries `address`, `location.{latitude, longitude}`, and `observed_at`. These are visible to anyone with access to HA's UI (Developer Tools → Events, Logbook, automations).
 - **Diagnostics download** — Settings → Devices & Services → ⋮ → Download diagnostics redacts email, password, the device name/title, address, latitude, longitude. It does **not** redact `battery_percent`, `charging`, `signal_label`, `steps_today`, `device_model`, or any `observed_at` / `observed_raw` timestamps. Those describe the wearer's behaviour over time; treat the file as sensitive even after redaction. The bug-report issue template reminds you to sanitise further before posting publicly.
 - **Multi-user HA** — anyone with login access to your HA instance can see all the entity states and attributes above. There is no per-user scoping for caregiver-tracker data.
@@ -94,13 +97,13 @@ After setup, click **Configure** on the integration card to adjust:
 
 - **Scan interval (minutes)** — default 10, minimum 10, max 120
 
-The integration handles login, session management, and CSRF on its own. Credentials are stored in HA's standard config-entry storage and never logged.
+The integration signs in once, keeps the session, and signs in again when the portal ends it. Credentials are stored in HA's standard config-entry storage and never logged.
 
-If you ever need to change the email or update the password, use **⋮ → Reconfigure** on the integration card.
+To update the password or the display name, use **⋮ → Reconfigure** on the integration card. The email cannot be changed there; delete the entry and add it again to track a different account.
 
 ## How data is updated
 
-The device emits a heartbeat with GPS / cell-tower location roughly once an hour. We poll the caregiver portal every 10 min by default — **expect ~10–20 min latency between when the device records a reading and when HA shows it**, with occasional 30+ min lag when the wearable's cell signal is poor.
+The device emits a heartbeat with GPS / cell-tower location roughly once an hour. We poll the caregiver portal every 10 min by default. Events (falls, cradle on/off) reach the portal within about a minute of happening, so **expect HA to show one up to about 11 minutes later**, and longer if the wearable has poor cell signal.
 
 This is **not real-time tracking**. If you need second-precision GPS, this is the wrong tool. The integration polls inside HA only; your credentials never leave HA.
 
@@ -120,15 +123,23 @@ Drop these in your `automations.yaml` (adjust entity IDs to match your install).
       entity_id: event.mom_alert
   condition:
     - "{{ trigger.to_state.attributes.event_type in ['Fall', 'SOS'] }}"
+    # The entity's state is the time it fired. Home Assistant writes that state again
+    # after a restart or a portal outage; without this line the old emergency is
+    # announced a second time.
+    - >-
+      {{ (now() - as_datetime(trigger.to_state.state,
+      default=now() - timedelta(days=1))).total_seconds() < 60 }}
   action:
     - service: notify.family_group
       data:
         title: "🚨 {{ trigger.to_state.attributes.event_type }} alert"
         message: >-
           Mom triggered {{ trigger.to_state.attributes.event_type }}
-          at {{ trigger.to_state.attributes.address }}
-          ({{ trigger.to_state.attributes.observed_at }})
+          ({{ trigger.to_state.attributes.observed_at }}).
+          Last known location: {{ trigger.to_state.attributes.address }}
 ```
+
+If you copied this example from an earlier version, add the second condition. The portal's events carry no location, so `address` and `location` are the last known fix, which can be an hour old; `location.observed_at` says when it was taken.
 
 ### Low-battery warning
 
@@ -156,13 +167,17 @@ Drop these in your `automations.yaml` (adjust entity IDs to match your install).
   trigger:
     - platform: state
       entity_id: binary_sensor.mom_online
-      to: "off"
+      # off: the device went quiet. unavailable: the integration cannot read the
+      # portal, so Fall / SOS alerts are off too.
+      to: ["off", "unavailable", "unknown"]
       for: "02:00:00"
   action:
     - service: notify.me
       data:
         message: "No update from Mom's MG device in over 2 hours. Check the portal."
 ```
+
+Set this one up. It is the only thing that tells you the alerts above have stopped working. A Home Assistant restart starts the two hours again.
 
 ### Zone-crossing notify
 
@@ -172,6 +187,7 @@ Drop these in your `automations.yaml` (adjust entity IDs to match your install).
     - platform: state
       entity_id: person.mom
       from: "Mom's Apartment"
+      not_to: ["unavailable", "unknown"]
   action:
     - service: notify.me
       data:
@@ -191,17 +207,16 @@ Drop these in your `automations.yaml` (adjust entity IDs to match your install).
 
 - **Only one care recipient.** If your MyGuardian login covers multiple wearers, the integration uses the portal's auto-selected default and logs a warning that the others are ignored. Full multi-recipient support is on the roadmap.
 - **No on-demand refresh.** The "Ring my device" button on the portal isn't surfaced. Polling is read-only.
-- **Posting lag is bimodal.** As described in *How data is updated* — sometimes ~1 min, sometimes 30 min. The integration cannot make MG faster.
-- **No real-time push.** MG provides no push API, websocket, or webhook for caregivers; everything is poll-based.
-- **Markup-scrape.** When MG changes the caregiver portal markup, this integration may break. A dashboard whose alert block goes missing or unparseable counts as a failed fetch, and after 24 h of consecutive fetch failures a Repair issue is raised. Per-card location parse misses still appear only at debug level.
-- **Alert-type labels verified against real data:** `Heart Beat`, `On Cradle`, `Off Cradle`. Any label containing `fall` or `sos` (case-insensitive) fires at critical priority as `Fall` or `SOS`, with the raw label in the `alert_type` attribute; `Manual Test` and `Power On` are matched exactly and everything else fires as `Other`. If you actually trigger a Fall or SOS and the integration mis-labels it, please file an issue with the observed `event_type` attribute on the event entity.
-- **No battery alert from MG itself.** The portal sends a low-battery alert via email/SMS but doesn't expose it on the dashboard feed; do battery automations on `sensor.<title>_battery` directly.
+- **Polling only.** The portal's web app has a live push channel; this integration does not use it.
+- **Private API.** When MG changes the portal, this integration may break. An activity feed that goes missing or changes shape counts as a failed poll rather than as "no alerts", and after an hour of failed polls a Repair issue is raised. If only battery, location or steps cannot be read, those entities go unknown, a warning is logged, and Fall / SOS detection carries on.
+- **What has been seen for real.** `Fall`, `On Cradle` and `Off Cradle` were checked against real events. No real SOS button press has been seen: `SOS` is mapped from the names in the portal's own code. An emergency the integration cannot name still fires, as `Fall` if its portal name mentions a fall and as `SOS` otherwise. If you get one with the wrong name, please file an issue with the `alert_type` attribute.
+- **`Heart Beat`, `Manual Test` and `Power On` no longer fire.** The new portal does not report them as events. They stay in the entity's list of types so existing automations remain valid.
 
 ## Troubleshooting & filing issues
 
-1. **First check the integration log** at Settings → System → Logs (filter `mymedicalguardian`). Debug-level lines show parser hits/misses.
+1. **First check the integration log** at Settings → System → Logs (filter `mymedicalguardian`). A failed poll is logged there with its reason.
 2. **Download diagnostics** from Settings → Devices & Services → MyMedicalGuardian Tracker → **⋮ → Download diagnostics**. Email, the device name, address and coordinates are redacted automatically, but battery, steps and timestamps are not; see [Privacy](#privacy) before attaching it to a public issue.
-3. **Repair UI** — if the portal is unreachable for >24 hours, a repair issue appears in Settings → Repairs with the last error. This is also the canonical sign that something needs your attention.
+3. **Repair UI** — if the portal cannot be read for more than an hour, a repair issue appears in Settings → Repairs with the last error. This is also the canonical sign that something needs your attention.
 4. **Open an issue** at [github.com/uofm-matt/ha-mymedicalguardian/issues](https://github.com/uofm-matt/ha-mymedicalguardian/issues) with the diagnostics download, your HA version, and the symptoms.
 
 ## Removal

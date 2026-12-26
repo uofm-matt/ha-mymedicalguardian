@@ -1,4 +1,4 @@
-"""Sensors derived from the dashboard + location-history snapshot."""
+"""Sensors derived from the portal snapshot."""
 
 from datetime import datetime
 
@@ -40,7 +40,7 @@ class _Base(MGEntity, SensorEntity):
 
 
 class MGEventSensor(_Base):
-    """Latest event type — Heart Beat / SOS / Fall / Manual Test / Power On."""
+    """What prompted the latest location fix, e.g. "Heartbeat Check In"."""
 
     _attr_translation_key = "event"
 
@@ -81,14 +81,8 @@ class MGBatterySensor(_Base):
 
     @property
     def native_value(self) -> int | None:
-        return self.coordinator.data.battery_percent if self.coordinator.data else None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, str]:
         snap = self.coordinator.data
-        if snap and snap.battery_observed_at:
-            return {"observed_at": snap.battery_observed_at.isoformat()}
-        return {}
+        return snap.status.battery_percent if snap else None
 
 
 class MGSignalSensor(_Base):
@@ -102,12 +96,13 @@ class MGSignalSensor(_Base):
 
     @property
     def native_value(self) -> str | None:
-        return self.coordinator.data.signal_label if self.coordinator.data else None
+        snap = self.coordinator.data
+        return snap.status.signal_label if snap else None
 
     @property
     def extra_state_attributes(self) -> dict[str, str]:
-        snap = self.coordinator.data
-        return {"slug": snap.signal_slug} if snap and snap.signal_slug else {}
+        label = self.native_value
+        return {"slug": label.lower()} if label else {}
 
 
 class MGStepsSensor(_Base):
@@ -124,15 +119,3 @@ class MGStepsSensor(_Base):
     @property
     def native_value(self) -> int | None:
         return self.coordinator.data.steps_today if self.coordinator.data else None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, float]:
-        snap = self.coordinator.data
-        if not snap:
-            return {}
-        out: dict[str, float] = {}
-        if snap.miles_today is not None:
-            out["miles"] = round(snap.miles_today, 2)
-        if snap.calories_today is not None:
-            out["calories"] = round(snap.calories_today, 2)
-        return out

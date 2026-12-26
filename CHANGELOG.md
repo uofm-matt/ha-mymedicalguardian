@@ -2,6 +2,36 @@
 
 Newest first, one entry per change: what changed, then why.
 
+## 1.1.0 — 2026-12-26
+
+Upgrade notes:
+
+- Every earlier version stopped working about 2026-12-15, when Medical Guardian replaced its caregiver portal. Fall and SOS alerts from this integration have been off since then. Install this version, then check that `binary_sensor.<name>_online` is not `unavailable`.
+- The first poll after the update announces any Fall or SOS from the outage that is still among the portal's newest 50 events, so an alert can arrive days late. Check `observed_at` on the event for when it happened.
+- If you copied the Fall / SOS or stale-data example from the README, copy it again. The first announced old emergencies a second time after an outage or restart. The second could not fire while the portal was unreachable.
+- Automations on `Heart Beat`, `Manual Test` or `Power On` will no longer fire: the new portal does not report them.
+- Gone because the new portal does not send them: the `miles` and `calories` attributes on the step sensor and `observed_at` on the battery sensor. `sensor.<name>_event` now shows the portal's new wording, e.g. `Heartbeat Check In` instead of `Heart Beat`. `alert_type` on the event entity now holds the portal's own type name, e.g. `fall_detected`.
+
+Changes:
+
+- New client for `app.medicalguardian.com` (`api.py`): signs in once, keeps the session, reads four JSON feeds, and signs in again when the portal ends the session — the old site and its HTML are gone. Entity ids, unique ids and event names are unchanged. Checked in Home Assistant 2026.12.3 against the live portal, with real events including a Fall.
+- An emergency whose opening event has a name this version does not know still fires, as `Fall` or `SOS` — a real SOS has never been seen, and the old portal had already renamed its events before it closed ("Device Off Charger" for `Off Cradle`), which made 1.0.1 report them as `Other`.
+- An activity feed that is missing, reports an error or changed format fails the poll — several of those used to look like a healthy poll with no alerts.
+- Battery, location or steps failing on their own no longer stops Fall / SOS detection; those entities go unknown and the reason is logged once.
+- Only a rejected email or password asks for a new login. A locked account, a rate limit, an email-verification request or a redirect to another host is retried and named in the Repair issue.
+- The Repair issue comes after 1 hour of failed polls instead of 24, at error level, and says Fall and SOS alerts are off — in the December outage nothing notified anyone, and a daily restart would have reset the 24 hour clock for good.
+- Alerts carry the last known location, with the time it was taken — the new feed's events have no place of their own.
+- State stored by older versions keeps its last-fired time and drops its list of handled alerts, which used the old portal's names — reading that list would announce the last alert again after the upgrade.
+- Diagnostics can be downloaded while setup is being retried — that is when the Repair issue asks for them, and it used to raise.
+- README: corrected both example automations (tests now run them), the update timing, the privacy section, and which devices are confirmed on the new portal.
+- Tests rewritten for the new client; they cover the faults the audit found nothing would notice, such as swapped credentials, swapped coordinates and inverted charging.
+
+Project:
+
+- Added `TODO.md`, the ranked backlog from a whole-repo audit — the caregiver portal moved to a new site about 2026-12-15, so no released version can log in, and the repo had no place that said so or listed the work.
+- Turned the Validate workflow back on — GitHub had disabled it on 2026-12-10 after 60 days without a commit, so nothing was being checked.
+- Added `.claude/refutations.md` — two suspected Home Assistant 2026.12 breakages were measured and did not hold, and the next audit should not pay for them again.
+
 ## 1.0.3 — 2026-10-10
 
 Upgrade notes:

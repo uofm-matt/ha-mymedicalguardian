@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api import BASE
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -16,13 +17,13 @@ if TYPE_CHECKING:
 
 def device_info(entry: MGConfigEntry, coordinator: MGCoordinator) -> DeviceInfo:
     snap = coordinator.data
-    model = snap.device_model if snap and snap.device_model else None
+    model = snap.status.model if snap else None
     info: DeviceInfo = {
         "identifiers": {(DOMAIN, entry.entry_id)},
         "manufacturer": "Medical Guardian",
         "name": entry.title,
         "entry_type": DeviceEntryType.SERVICE,
-        "configuration_url": "https://www.mymedicalguardian.com/",
+        "configuration_url": BASE,
     }
     if model:
         info["model"] = model
